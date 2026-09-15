@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="refresh" content="5">
+<title>ollama-quic-tunnel console</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, sans-serif; margin: 1rem 2rem; line-height: 1.4; }
+  h1 { font-size: 1.3rem; } h2 { font-size: 1.1rem; margin-top: 2rem; }
+  table { border-collapse: collapse; width: 100%; margin-top: .5rem; }
+  th, td { border: 1px solid #8886; padding: .25rem .6rem; text-align: left; font-size: .9rem; }
+  th { background: #8882; }
+  .badge { display: inline-block; padding: .05rem .5rem; border-radius: 999px; font-size: .8rem; }
+  .ok { background: #2e7d32aa; } .warn { background: #ef6c00aa; } .dead { background: #c62828aa; }
+  form { display: inline; }
+  input[type=text] { width: 14rem; }
+  button, input[type=submit] { cursor: pointer; }
+  footer { margin-top: 2.5rem; font-size: .8rem; opacity: .7; }
+</style>
+</head>
+<body>
+
+<h1>Node {{.Self.Hostname}} <small>({{.Self.ID}})</small></h1>
+<p>
+  generation {{.Self.Generation}} · version {{.Self.Version}} ·
+  user_occupied:
+  {{if .Occupied.Manual}}
+    <span class="badge warn">manual — {{.Occupied.Occupied}}</span>
+  {{else if .Occupied.Occupied}}
+    <span class="badge warn">auto — busy</span>
+  {{else}}
+    <span class="badge ok">auto — idle</span>
+  {{end}}
+  <form method="post" action="/api/occupied">
+    <input type="hidden" name="occupied" value="{{if .Occupied.Occupied}}false{{else}}true{{end}}">
+    <button type="submit">{{if .Occupied.Occupied}}Release (auto){{else}}Mark occupied{{end}}</button>
+  </form>
+  · share:
+  {{if .Shared}}
+    <span class="badge ok">on</span>
+  {{else}}
+    <span class="badge warn">off</span>
+  {{end}}
+  <form method="post" action="/api/share">
+    <input type="hidden" name="shared" value="{{if .Shared}}false{{else}}true{{end}}">
+    <button type="submit">{{if .Shared}}Stop sharing{{else}}Share with cluster{{end}}</button>
+  </form>
+</p>
+
+<h2>Topology</h2>
+<table>
+  <tr><th>ID</th><th>Address</th><th>State</th><th>Load1</th><th>RAM</th><th>Swap</th><th>GPU %</th><th>VRAM</th><th>Shared</th><th>Occupied</th><th>Models</th><th>Last seen</th></tr>
+  <tr>
+    <td>{{.Self.ID}} (this node)</td><td>{{if .SelfAddr}}{{.SelfAddr}}{{else}}—{{end}}</td><td><span class="badge ok">alive</span></td>
+    <td>{{printf "%.2f" .Self.Load1}}</td>
+    <td>{{.Self.RAMUsedMB}} / {{.Self.RAMMB}} MiB</td>
+    <td>{{.Self.SwapUsedMB}} / {{.Self.SwapTotalMB}} MiB</td>
+    <td title="{{.Self.GPU}}">{{if .Self.GPU}}{{.Self.GPU}} · {{.Self.GPUUtilPercent}}%{{else}}—{{end}}</td>
+    <td>{{.Self.VRAMUsedMB}} / {{.Self.VRAMTotalMB}} MiB</td>
+    <td>{{.Self.Shared}}</td>
+    <td>{{.Self.UserOccupied}}</td>
+    <td>{{len .Self.Models}}</td><td>now</td>
+  </tr>
+  {{range .Peers}}
+  <tr>
+    <td>{{.ID}}</td>
+    <td>{{if .Addr}}{{.Addr}}{{else}}—{{end}}</td>
+    <td>{{if .Alive}}<span class="badge ok">alive</span>{{else}}<span class="badge dead">dead</span>{{end}}</td>
+    <td>{{printf "%.2f" .Load1}}</td>
+    <td>{{.RAMUsedMB}} / {{.RAMTotalMB}} MiB</td>
+    <td>{{.SwapUsedMB}} / {{.SwapTotalMB}} MiB</td>
+    <td title="{{.GPUName}}">{{if .GPUName}}{{.GPUName}} · {{.GPUPercent}}%{{else}}—{{end}}</td>
+    <td>{{.VRAMUsedMB}} / {{.VRAMTotalMB}} MiB</td>
+    <td>{{.Shared}}</td>
+    <td>{{.UserOccupied}}</td>
+    <td>{{.ModelCount}}</td><td>{{.LastSeen}}</td>
+  </tr>
+  {{end}}
+  {{if not .Peers}}<tr><td colspan="12"><i>no peers discovered yet</i></td></tr>{{end}}
+</table>
+
+<h2>Models (cluster-wide, deduplicated by name)</h2>
+<table>
+  <tr><th>Name</th><th>Size</th></tr>
+  {{range .Models}}<tr><td>{{.Name}}</td><td>{{.Size}}</td>{{end}}
+  {{if not .Models}}<tr><td colspan="2"><i>registry empty or local Ollama unreachable</i></td></tr>{{end}}
+</table>
+
+<h2>Model routing rules</h2>
+<p style="font-size:.85rem">
+  Edit the cluster routing table on its own page (no auto-refresh):
+  <a href="/routing">open routing editor →</a>
+</p>
+
+<h2>Settings (replicated cluster-wide, last-writer-wins)</h2>
+<table>
+  <tr><th>Key</th><th>Value</th><th>Version</th><th>Writer</th><th>Updated</th><th>Edit</th></tr>
+  {{range .Settings}}
+  <tr>
+    <td><code>{{.Key}}</code></td><td>{{.Value}}</td><td>{{.Version}}</td><td>{{.Writer}}</td>
+    <td>{{.UpdatedAt.Format "15:04:05"}}</td>
+    <td>
+      <form method="post" action="/api/settings">
+        <input type="hidden" name="key" value="{{.Key}}">
+        <input type="text" name="value" value="{{.Value}}">
+        <input type="submit" value="Save">
+      </form>
+    </td>
+  </tr>
+  {{end}}
+  <tr>
+    <td>
+      <form method="post" action="/api/settings">
+        <input type="text" name="key" placeholder="new.key">
+        <input type="text" name="value" placeholder="value">
+        <input type="submit" value="Add / Update">
+      </form>
+    </td><td colspan="5"></td>
+  </tr>
+</table>
+
+<h2>Routing history (last {{len .Events}} of most recent events on this node)</h2>
+<table>
+  <tr><th>Time</th><th>Action</th><th>Model</th><th>Target</th><th>Reason</th></tr>
+  {{range .Events}}
+  <tr>
+    <td>{{.Time.Format "15:04:05"}}</td>
+    <td>{{if eq .Action "remote"}}<span class="badge ok">remote</span>{{else if eq .Action "reject"}}<span class="badge dead">reject</span>{{else}}<span class="badge warn">local</span>{{end}}</td>
+    <td><code>{{.Model}}</code></td>
+    <td>{{.Target}}</td>
+    <td>{{.Reason}}</td>
+  </tr>
+  {{end}}
+  {{if not .Events}}<tr><td colspan="5"><i>no routing decisions recorded yet</i></td></tr>{{end}}
+</table>
+
+<footer>
+  refreshed every 5 s · JSON state at <a href="/api/state">/api/state</a> ·
+  Prometheus metrics on the -metrics port
+</footer>
+
+</body>
+</html>

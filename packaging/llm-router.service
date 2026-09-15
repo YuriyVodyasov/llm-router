@@ -1,0 +1,37 @@
+[Unit]
+Description=llm-router node (HTTP->QUIC+mTLS proxy and cluster node)
+Documentation=https://github.com/example/llm-router
+# QUIC (UDP 4433) and the discovery broadcast (UDP 44330) need the network
+# up so a node can reach its segment.
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+# The node is flag-based and re-reads no config on the fly, so its whole
+# runtime config is one options string the operator edits in the environment
+# file (roles, ports, cert paths, db, gateway, console); a `restart` is the
+# reload. systemd word-splits the unquoted expansion below.
+EnvironmentFile=/etc/default/llm-router
+ExecStart=/usr/bin/llm-router $LLM_ROUTER_OPTS
+Restart=on-failure
+RestartSec=5
+# 25 s > the node's 20 s shutdown budget, so systemd never races its drain.
+TimeoutStopSec=25
+
+# Hardening: the node only needs its state dir, the cert dir, and the network
+# (no GPU access, no home). Read-only view of the rest.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ProtectControlGroups=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+# CWD is a writable per-service state dir; relative paths (-db node.db,
+# certs/*.crt) resolve here. The operator points -db / -server-cert / etc. at
+# absolute paths in the env file rather than relying on CWD.
+StateDirectory=llm-router
+
+[Install]
+WantedBy=multi-user.target

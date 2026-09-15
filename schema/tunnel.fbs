@@ -1,0 +1,120 @@
+// FlatBuffers schema for the HTTP-over-QUIC (mTLS) LLM tunnel and the
+// self-organizing cluster control plane.
+namespace tunnel;
+
+file_identifier "TUNL";
+
+// A single HTTP header key/value pair.
+table Header {
+  key:   string (id: 0);
+  value: string (id: 1);
+}
+
+// Request head: metadata only. The body travels as StreamChunk frames with
+// direction=0 (client->server) until is_final, so request bodies stream
+// without being buffered.
+table HttpRequest {
+  id:           uint64 (id: 0);
+  method:       string (id: 1);
+  path:         string (id: 2);
+  headers:      [Header] (id: 3);
+  content_type: string (id: 4);
+  is_websocket: bool   (id: 5);    // upgrade to WebSocket
+}
+
+// Response head: status + headers (+ optional small body). The head piggybacks
+// the egress load so the router learns the peer state without a separate
+// announcement; the final StreamChunk refreshes it after a long generation.
+table HttpResponse {
+  id:           uint64 (id: 0);
+  status:       uint16 (id: 1);
+  headers:      [Header] (id: 2);
+  body:         [ubyte] (id: 3);
+  is_final:     bool   (id: 4);
+  is_websocket: bool   (id: 5);
+
+    // Piggybacked egress load: absent fields mean
+    // "not reported" and decode as zero.
+  load_percent: uint8  (id: 6);    // 0..100, 0 also = idle
+  inflight:     uint32 (id: 7);
+  queue:        uint32 (id: 8);
+}
+
+// A data frame: an HTTP body chunk or a WebSocket frame. The final frame
+// (is_final) of a server->client stream piggybacks the egress load so the
+// router learns the peer is free without waiting for the next announcement tick.
+table StreamChunk {
+  id:    uint64 (id: 0);
+  data:  [ubyte] (id: 1);
+  is_final:  bool (id: 2);
+  direction: ubyte (id: 3);        // 0 = client->server, 1 = server->client (for WS)
+
+    // Piggybacked egress load on the final frame of a stream:
+    // absent fields mean "not reported" (e.g. client->server chunks) and decode as zero.
+  load_percent: uint8 (id: 4);     // 0..100, 0 also = idle
+  inflight:     uint32 (id: 5);
+  queue:        uint32 (id: 6);
+}
+
+// A model available on a node, from its local registry.
+table ModelInfo {
+  name: string (id: 0);
+  size: uint64 (id: 1);            // bytes on disk
+}
+
+// One cluster setting replicated through state sync. Receivers merge it into
+// their local DB with last-writer-wins: higher version wins, ties break by
+// newer updated_at, then by lexicographically greater writer (deterministic).
+table SettingEntry {
+  key:       string (id: 0);
+  value:     string (id: 1);
+  version:   uint64 (id: 2);       // monotonic per-key counter of the winning write
+  updated_at: int64 (id: 3);       // unix nanos of the winning write
+  writer:    string (id: 4);       // node ID that produced the winning write
+}
+
+// Full node state exchanged by the control plane (discovery + state sync).
+table NodeState {
+    // Identity
+  id:          string (id: 0);
+  generation:  uint64 (id: 1);     // monotonic, bumped on any state change
+  hostname:    string (id: 2);
+  version:     string (id: 3);
+
+    // Capacity
+  gpu:          string (id: 4);    // "" when no GPU
+  gpu_count:    uint32 (id: 5);
+  vram_total_mb: uint64 (id: 6);
+  cpu_cores:    uint32 (id: 7);
+  ram_mb:       uint64 (id: 8);    // total physical RAM
+  ram_used_mb:  uint64 (id: 9);    // used physical RAM (excludes reclaimable caches)
+  swap_total_mb: uint64 (id: 10);
+  swap_used_mb: uint64 (id: 11);
+  load1:        float32 (id: 12);  // load average, 1-minute window
+  is_user_machine: bool (id: 13);
+  user_occupied:   bool (id: 14);
+
+    // Availability
+  models: [ModelInfo] (id: 15);
+
+    // Cluster settings snapshot: full list, small and rare-changing.
+  settings: [SettingEntry] (id: 16);
+
+    // Load
+  inflight:       uint32 (id: 17);
+  queue:          uint32 (id: 18);
+  load_percent:   uint8  (id: 19); // 0..100
+  gpu_util_percent: uint8 (id: 20); // 0..100
+  vram_used_mb:   uint64 (id: 21);
+
+    // Sharing: false opts the node out of inbound cluster routing.
+  share: bool (id: 22);
+}
+
+union Payload { HttpRequest, HttpResponse, StreamChunk, NodeState }
+
+table Message {
+  payload: Payload (id: 1);
+}
+
+root_type Message;

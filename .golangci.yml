@@ -1,0 +1,229 @@
+version: "2"
+run:
+  concurrency: 8
+  go: 1.27.1
+  modules-download-mode: readonly
+  issues-exit-code: 2
+  # Lint test files too: regressions live in tests just as much as in
+  # production code. Style clashes with test idioms are handled by scoped
+  # exclusions below, not by disabling linters project-wide.
+  tests: true
+  allow-parallel-runners: false
+linters:
+  # Everything on; the only disables are deprecated linters. Linters whose
+  # defaults do not fit the codebase are configured via settings, not switched
+  # off — thresholds live here so they are reviewable in one place.
+  default: all
+  disable:
+    # Deprecated in golangci-lint v2 (replaced by depguard and wsl_v5).
+    - gomodguard
+    - wsl
+    # Deprecated in golangci-lint v2.13.0 (replaced by exhaustruct_v5).
+    - exhaustruct
+  settings:
+    wrapcheck:
+      ignore-sigs:
+        - database/sql
+        - encoding/json
+        - net/http
+        - github.com/google/uuid
+        - errors
+        - fmt
+        - log/slog
+        - github.com/shirou/gopsutil/v4/cpu
+    depguard:
+      # Clean architecture for THIS module: reusable libraries stay
+      # self-contained and generated code stays dependency-free.
+      rules:
+        pkg-isolation:
+          files:
+            - "**/pkg/**"
+          deny:
+            - pkg: github.com/YuriyVodyasov/llm-router/internal
+              desc: reusable pkg libraries must not depend on application internals
+            - pkg: github.com/YuriyVodyasov/llm-router/cmd
+              desc: reusable pkg libraries must not depend on the binary entrypoint
+        generated-code-purity:
+          files:
+            - "**/internal/gen/**"
+          deny:
+            - pkg: github.com/YuriyVodyasov/llm-router
+              desc: generated FlatBuffers code must not import module packages
+    ireturn:
+      allow:
+        - anon
+        - error
+        - empty
+        - stdlib
+        - "^github.com/YuriyVodyasov/llm-router/internal/quicx.Connection$"
+    tagliatelle:
+      case:
+        rules:
+          json: snake
+          yaml: snake
+    # Complexity and size linters (funlen 60/40, gocognit 30, cyclop 10,
+    # gocyclo 30, nestif 5) run at their own documented defaults: thresholds
+    # are not negotiated per codebase — code is brought to the tool.
+    varnamelen:
+      # Short names are fine inside tight scopes and for canonical Go idioms;
+      # everything else gets renamed, not ignored.
+      ignore-names:
+        - id
+        - ok
+        - tt
+        - tc
+        - wg
+        - mu
+        - rr
+        - w
+        - r
+        - tx
+        - db
+        - fn
+        - ip
+      ignore-decls:
+        - t testing.T
+        - b testing.B
+        - tt *testing.T
+        - tc *testing.T
+        - i int
+        - j int
+        - k int
+        - n int
+        - err error
+        - _ error
+        - _ = range
+    # dupl (150 tokens) and goconst (min-len 3, 3 occurrences) likewise run
+    # at their defaults.
+    prealloc:
+      # Flag every unsized declaration feeding an append loop, not only the
+      # simple cases: hot-path reallocations were the whole point of the
+      # noconcat rule too.
+      simple: false
+      range-loops: true
+      for-loops: true
+    gocritic:
+      disabled-checks:
+        - wrapperFunc
+        - unnamedResult
+        - hugeParam
+      enabled-tags:
+        - performance
+        - style
+        - experimental
+    # lll runs at its default 120 columns.
+    misspell:
+      locale: US
+    exhaustruct_v5:
+      # Literals for these stay partial on purpose: stdlib/third-party structs
+      # with dozens of irrelevant fields, private constructors that zero-init
+      # before use, and value objects with unexported state.
+      ignore-patterns:
+      # Stdlib / third-party structs with dozens of irrelevant fields.
+      - "^net/http.Server$"
+      - "^net/http.Client$"
+      - "^net/http.Transport$"
+      - "^net.UDPAddr$"
+      - "^net.ListenConfig$"
+      - "^github.com/google/flatbuffers/go.Table$"
+      - "^golang.org/x/net/websocket.Server$"
+      - "^crypto/tls.Config$"
+      - "^crypto/x509.Certificate$"
+      - "^crypto/x509/pkix.Name$"
+      - "^encoding/pem.Block$"
+      - "^github.com/quic-go/quic-go.Config$"
+      - "^github.com/prometheus/client_golang/prometheus.CounterOpts$"
+      - "^github.com/prometheus/client_golang/prometheus.HistogramOpts$"
+      - "^github.com/prometheus/client_golang/prometheus.GaugeOpts$"
+      # llmstat.Snapshot's zero value is the deliberate "no signal" sentinel
+      # (a fresh probe with no reading); the detector must not fill every field.
+      - "^github.com/YuriyVodyasov/llm-router/internal/llmstat.Snapshot$"
+    wsl_v5:
+      allow-first-in-block: true
+      allow-whole-block: false
+      branch-max-lines: 2
+  exclusions:
+    generated: lax
+    rules:
+      # Test files are linted, but several linters encode production-code
+      # philosophy that does not fit table-driven/white-box Go tests: shared
+      # sequential state instead of t.Parallel, package-internal access,
+      # fixture literals and deliberate errors.New stubs.
+      - path: _test\.go$
+        linters:
+          - paralleltest
+          - testpackage
+          - goconst
+          - err113
+          - dogsled
+          - nlreturn
+          - noctx
+          - gosec
+          - wrapcheck
+          - wsl_v5
+          # Test helpers hand back sqlmock/mock interfaces; repository fakes
+          # return (nil, nil) to mean "not found", mirroring the real repos.
+          - ireturn
+          - nilnil
+          # Fixtures and mocks intentionally under-fill option/config structs;
+          # long subtest tables are the point of table-driven tests.
+          - exhaustruct_v5
+          - funlen
+          - gocognit
+          - cyclop
+          - gocyclo
+          - nestif
+          - varnamelen
+          - maintidx
+          # Probe structs in tests have no wire contract.
+          - musttag
+          - tagliatelle
+      # The custom vet analyzers: Run's contract is (nil, nil) on success,
+      # the Analyzer structs rely on framework defaults, and `var Analyzer` is
+      # the mandatory go/analysis registration pattern.
+      - path: tools/noconcat/
+        linters:
+          - nilnil
+          - exhaustruct_v5
+          - gochecknoglobals
+      # encoding.TextUnmarshaler requires a pointer receiver while plain
+      # accessors stay on the value receiver.
+      - path: pkg/types/
+        linters:
+          - recvcheck
+      # Prometheus metrics are deliberately registered once as package
+      # globals via promauto and used by both role packages.
+      - path: internal/metrics/
+        linters:
+          - gochecknoglobals
+       # cgo interop (both backends): nvml_linux.go dlopens the NVML C shim and
+       # apple_darwin.go drives Metal/IORegistry through an Objective-C cgo
+       # preamble. gocritic/godot/nlreturn misparse that layout (dual "C" import,
+       # C one-liner comments, &cgo-call expressions); dupword trips on the
+       # C-prose comments and gochecknoglobals on the lazy-init globals
+       # (appleOnce/appleGPUs) that cache the device list across samples.
+      - path: internal/gpuinfo/(nvml_linux|apple_darwin)\.go
+        linters:
+          - gocritic
+          - godot
+          - nlreturn
+          - dupword
+          - gochecknoglobals
+    presets:
+      - comments
+      - common-false-positives
+      - legacy
+      - std-error-handling
+    paths:
+      - third_party$
+      - builtin$
+      - examples$
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/YuriyVodyasov/llm-router
+

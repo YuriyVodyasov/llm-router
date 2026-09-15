@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Model routing rules · ollama-quic-tunnel</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, sans-serif; margin: 1rem 2rem; line-height: 1.4; }
+  h1 { font-size: 1.3rem; } h2 { font-size: 1.1rem; margin-top: 2rem; }
+  table { border-collapse: collapse; width: 100%; margin-top: .5rem; }
+  th, td { border: 1px solid #8886; padding: .25rem .6rem; text-align: left; font-size: .9rem; }
+  th { background: #8882; }
+  form { display: inline; }
+  input[type=text] { width: 12rem; }
+  button, input[type=submit] { cursor: pointer; }
+  footer { margin-top: 2.5rem; font-size: .8rem; opacity: .7; }
+</style>
+</head>
+<body>
+
+<h1>Model routing rules</h1>
+<p>
+  <a href="/">← back to dashboard</a>
+  · these rules are cluster-wide and replicated; the default load/VRAM/RTT
+  router is used only when no rule matches.
+</p>
+<p style="font-size:.85rem">
+  <b>Target node</b> answers the model if it is alive and available
+  (not overdue, sharing, not busy); target&nbsp;=&nbsp;this node answers
+  locally. A busy/unavailable target falls through to
+  <b>fallback node</b>, then <b>fallback model</b>. Leave a fallback empty
+  to skip it. This page does not auto-refresh so edits are not disturbed.
+</p>
+
+<table>
+  <tr><th>Model</th><th>Target node</th><th>Fallback node</th><th>Fallback model</th><th>Actions</th></tr>
+  {{range $i, $rule := .Routing}}
+  <tr>
+    <td>
+      <form method="post" action="/api/routing">
+        <input type="hidden" name="action" value="edit">
+        <input type="hidden" name="index" value="{{$i}}">
+        <input type="text" name="model" value="{{.Model}}">
+    </td>
+    <td><input type="text" name="target_node" value="{{.TargetNode}}"></td>
+    <td><input type="text" name="fallback_node" value="{{.FallbackNode}}"></td>
+    <td><input type="text" name="fallback_model" value="{{.FallbackModel}}"></td>
+    <td><input type="submit" value="Save">
+      </form>
+      <form method="post" action="/api/routing">
+        <input type="hidden" name="action" value="delete">
+        <input type="hidden" name="index" value="{{$i}}">
+        <button type="submit">Delete</button>
+      </form>
+    </td>
+  </tr>
+  {{end}}
+  <tr>
+    <td>
+      <form method="post" action="/api/routing">
+        <input type="hidden" name="action" value="add">
+        <input type="text" name="model" placeholder="model (e.g. llama3.2:70b)">
+    </td>
+    <td><input type="text" name="target_node" placeholder="node-id"></td>
+    <td><input type="text" name="fallback_node" placeholder="node-id (optional)"></td>
+    <td><input type="text" name="fallback_model" placeholder="model (optional)"></td>
+    <td><input type="submit" value="Add">
+      </form>
+    </td>
+  </tr>
+  {{if not .Routing}}<tr><td colspan="5"><i>no routing rules — the default load/VRAM/RTT router decides</i></td></tr>{{end}}
+</table>
+
+<footer>
+  rules read live from the cluster settings (LWW-replicated). Saved edits
+  return here and are validated before persisting.
+</footer>
+
+</body>
+</html>
