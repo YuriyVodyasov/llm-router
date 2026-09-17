@@ -5,7 +5,7 @@
 
 BINARY      := bin/node
 BINARY_NVML := bin/node-nvml
-MODULE      := github.com/example/llm-router
+MODULE      := github.com/YuriyVodyasov/llm-router
 PKG_VERSION := $(MODULE)/pkg/version
 
 VERSION ?= $(shell git describe --tags --always --dirty= 2>/dev/null)

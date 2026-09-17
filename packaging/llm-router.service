@@ -1,6 +1,6 @@
 [Unit]
 Description=llm-router node (HTTP->QUIC+mTLS proxy and cluster node)
-Documentation=https://github.com/example/llm-router
+Documentation=https://github.com/YuriyVodyasov/llm-router
 # QUIC (UDP 4433) and the discovery broadcast (UDP 44330) need the network
 # up so a node can reach its segment.
 Wants=network-online.target

@@ -22,6 +22,11 @@ out="$repo/THIRD_PARTY_LICENSES"
 verify=0
 [ "${1:-}" = "--verify" ] && verify=1
 
+# Main module path is derived live so its name can never go stale: packages of
+# the main module are part of `go list -deps ./...` and must be excluded from
+# the third-party closure (its own LICENSE + scripts/* would otherwise leak in).
+main_module=$(go list -m -f '{{.Path}}')
+
 # ---------------------------------------------------------------------------
 # Module map: path → version, path → dir, built from the modules actually
 # present in the module cache (`go list -m all` also lists graph-only test
@@ -45,7 +50,7 @@ closure_modules() {
 	go list -deps -f '{{if .Module}}{{.Module.Path}}{{end}}' ./... \
 		| grep -v '^$' \
 		| sort -u \
-		| grep -v '^github.com/example/llm-router$'
+		| grep -v "^${main_module}$"
 }
 
 # ---------------------------------------------------------------------------
