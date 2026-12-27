@@ -2,9 +2,12 @@
 
 package gpuinfo
 
-// Sample returns every accelerator (AMD via sysfs, plus NVML under the nvml
-// tag). ok is false when discovery failed so the caller keeps its last good
-// summary — a wiped reading must not misroute the router onto a busy node.
+// Sample returns every supported accelerator on this node: AMD amdgpu cards
+// from sysfs plus (with the nvml build tag) NVML devices. The second result
+// reports whether the discovery pass succeeded; a discovery failure is signaled
+// so the caller can keep its last good summary instead of announcing an empty
+// one (a wiped GPU reading misroutes the cluster router onto a node that is in
+// fact busy).
 func Sample() (Summary, bool) {
 	amd, amdErr := amdDevices("/sys/class/drm")
 	nv, nvErr := nvidiaDevices()

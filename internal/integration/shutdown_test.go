@@ -3,9 +3,9 @@ package integration
 import (
 	"context"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,32 +16,43 @@ import (
 	"github.com/YuriyVodyasov/llm-router/internal/mtls"
 )
 
-// freeTCPPort grabs an ephemeral TCP port and releases it; a small race
-// window remains, acceptable for tests.
-func freeTCPPort(t *testing.T) string {
-	t.Helper()
-
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-
-	addr := ln.Addr().String()
-	require.NoError(t, ln.Close())
-
-	return addr
+// addrSink collects the bound addresses the OnListening hook reports.
+type addrSink struct {
+	mu    sync.Mutex
+	addrs map[string]string
 }
 
-// freeUDPPort grabs an ephemeral UDP port and releases it; a small race
-// window remains, acceptable for tests.
-func freeUDPPort(t *testing.T) string {
+func (s *addrSink) hook(kind, addr string) {
+	s.mu.Lock()
+	s.addrs[kind] = addr
+	s.mu.Unlock()
+}
+
+func (s *addrSink) addr(kind string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.addrs[kind]
+}
+
+// waitAddr polls the sink until kind is reported; the hook fires only after
+// the bind, so a returned addr proves the listener is up.
+func waitAddr(t *testing.T, sink *addrSink, kind string) string {
 	t.Helper()
 
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	require.NoError(t, err)
+	deadline := time.Now().Add(5 * time.Second)
 
-	addr := pc.LocalAddr().String()
-	require.NoError(t, pc.Close())
+	for time.Now().Before(deadline) {
+		if addr := sink.addr(kind); addr != "" {
+			return addr
+		}
 
-	return addr
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	t.Fatalf("listener %q did not come up in time", kind)
+
+	return ""
 }
 
 // TestShutdownDrainsInflightRequest proves graceful shutdown end-to-end: a
@@ -61,37 +72,44 @@ func TestShutdownDrainsInflightRequest(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	quicAddr := freeUDPPort(t)
-	httpAddr := freeTCPPort(t)
-
 	rootCtx, cancel := context.WithCancel(context.Background())
 
 	runErrs := make(chan error, 2)
 
+	egressSink := &addrSink{addrs: map[string]string{}}
+
 	go func() {
 		runErrs <- egress.Run(rootCtx, egress.Config{
-			ListenAddr: quicAddr,
-			OllamaURL:  upstream.URL,
-			CertFile:   paths.ServerCert,
-			KeyFile:    paths.ServerKey,
-			CAFile:     paths.CA,
-			Allow0RTT:  false,
+			ListenAddr:  "127.0.0.1:0",
+			OllamaURL:   upstream.URL,
+			CertFile:    paths.ServerCert,
+			KeyFile:     paths.ServerKey,
+			CAFile:      paths.CA,
+			Allow0RTT:   false,
+			OnListening: egressSink.hook,
 		})
 	}()
 
+	// The egress role binds an ephemeral QUIC port; read the actual address
+	// from the hook and hand it to the ingress role as its EgressAddr.
+	quicAddr := waitAddr(t, egressSink, "quic")
+
+	ingressSink := &addrSink{addrs: map[string]string{}}
+
 	go func() {
 		runErrs <- ingress.Run(rootCtx, ingress.Config{
-			HTTPListen: httpAddr,
-			EgressAddr: quicAddr,
-			CertFile:   paths.ClientCert,
-			KeyFile:    paths.ClientKey,
-			CAFile:     paths.CA,
-			ServerName: "egress",
+			HTTPListen:  "127.0.0.1:0",
+			EgressAddr:  quicAddr,
+			CertFile:    paths.ClientCert,
+			KeyFile:     paths.ClientKey,
+			CAFile:      paths.CA,
+			ServerName:  "egress",
+			OnListening: ingressSink.hook,
 		})
 	}()
 
 	// Wait until the HTTP side accepts before firing the request.
-	waitHTTPOrFail(t, httpAddr)
+	httpAddr := waitAddr(t, ingressSink, "http")
 
 	type httpResult struct {
 		status int
@@ -148,23 +166,4 @@ func TestShutdownDrainsInflightRequest(t *testing.T) {
 			t.Fatal("role did not return after context cancel")
 		}
 	}
-}
-
-// waitHTTPOrFail polls the TCP address until something accepts.
-func waitHTTPOrFail(t *testing.T, addr string) {
-	t.Helper()
-
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		conn, dialErr := net.DialTimeout("tcp", addr, 100*time.Millisecond)
-		if dialErr == nil {
-			_ = conn.Close()
-
-			return
-		}
-
-		time.Sleep(25 * time.Millisecond)
-	}
-
-	t.Fatalf("ingress HTTP never came up on %s", addr)
 }

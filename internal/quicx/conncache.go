@@ -6,46 +6,68 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+
+	"github.com/quic-go/quic-go"
 )
 
-// ConnCache caches one QUIC connection per peer address. Control and data
-// streams share one instance so a full mesh holds N-1 connections per node.
+// Conn is the subset of the quic-go connection the cache and its consumers
+// use. quic-go collapsed its Connection interface into the concrete *Conn
+// struct (v0.62); a narrow local interface keeps Drop/CloseAll/reapClosed
+// testable against fakes and isolates the cache from quic-go's churn.
+type Conn interface {
+	Context() context.Context
+	CloseWithError(code quic.ApplicationErrorCode, desc string) error
+	OpenStreamSync(ctx context.Context) (*quic.Stream, error)
+}
+
+// ConnCache caches one QUIC connection per peer address — the whole "pool"
+// for a peer, since a single QUIC connection multiplexes unlimited streams.
+// Control streams (membership.Syncer) and data streams (ingress) share one
+// instance per node.
 type ConnCache struct {
 	mu      sync.Mutex
-	conns   map[string]Connection
-	pending map[string]*dialCall
+	conns   map[string]Conn
+	pending map[string]*dialCall // single-flight: concurrent Gets share one dial
 
-	dial func(ctx context.Context, addr string) (Connection, error)
+	// dial establishes a QUIC connection; a field so tests can simulate hanging or failing dials.
+	dial func(ctx context.Context, addr string) (Conn, error)
 
+	// OnDial observes a finished dial attempt (fail=true on error); nil disables.
 	OnDial func(fail bool)
+	// OnDrop observes a cached connection discarded via Drop; nil disables.
 	OnDrop func()
 }
 
-// dialCall is an in-flight dial shared by callers for the same address.
+// dialCall is an in-flight dial shared by all goroutines asking for the same address; res is written before done
+// closes.
 type dialCall struct {
 	done chan struct{}
-	conn Connection
+	conn Conn
 	err  error
 }
 
-// NewConnCache builds a cache dialing with the given client mTLS config.
+// NewConnCache builds a cache dialing with the given client mTLS config and
+// the standard tunnel quic config (shared with the listener side). The client
+// side fixes allow0RTT=false: quic-go only acts on Allow0RTT on the server;
+// a dialer's early-data attempt is driven by its session ticket instead.
 func NewConnCache(tlsCfg *tls.Config, enableQlog bool) *ConnCache {
 	return &ConnCache{
 		mu:      sync.Mutex{},
-		conns:   make(map[string]Connection),
+		conns:   make(map[string]Conn),
 		pending: make(map[string]*dialCall),
-		OnDial:  nil,
+		OnDial:  nil, // optional observers, wired by the owner
 		OnDrop:  nil,
-		dial: func(ctx context.Context, addr string) (Connection, error) {
+		dial: func(ctx context.Context, addr string) (Conn, error) {
 			return DialQUIC(ctx, addr, tlsCfg, QuicConfig(enableQlog, false))
 		},
 	}
 }
 
-// Get returns the cached connection or dials a new one. Concurrent callers for
-// the same address wait for one shared dial; if that dial died with the
-// initiator's request, a live caller retries once on its own behalf.
-func (c *ConnCache) Get(ctx context.Context, addr string) (Connection, error) {
+// Get returns the cached connection or dials a new one. Concurrent callers
+// wait for a single shared dial. If that dial failed because its initiator's
+// request died (context canceled), a live caller retries once on its own
+// behalf instead of inheriting someone else's cancellation.
+func (c *ConnCache) Get(ctx context.Context, addr string) (Conn, error) {
 	conn, err := c.getOnce(ctx, addr)
 	if err != nil && errors.Is(err, context.Canceled) && ctx.Err() == nil {
 		return c.getOnce(ctx, addr)
@@ -54,7 +76,9 @@ func (c *ConnCache) Get(ctx context.Context, addr string) (Connection, error) {
 	return conn, err
 }
 
-// Drop discards and closes the cached connection for addr so the next Get re-dials.
+// Drop discards the cached connection for addr and closes it so the next Get
+// redials from scratch. Any consumer observing a broken exchange may call it —
+// control and data planes share the cache, so one drop heals both.
 func (c *ConnCache) Drop(addr string) {
 	c.mu.Lock()
 	conn := c.conns[addr]
@@ -70,7 +94,8 @@ func (c *ConnCache) Drop(addr string) {
 	}
 }
 
-// CloseAll tears down every cached connection. Idempotent.
+// CloseAll tears down every cached connection; used on shutdown after
+// in-flight exchanges drained. Idempotent.
 func (c *ConnCache) CloseAll() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -90,9 +115,12 @@ func (c *ConnCache) Len() int {
 	return len(c.conns)
 }
 
-// reapClosed removes the map entry once the connection closes on its own.
-// The identity check makes it a no-op for entries already removed via Drop/CloseAll.
-func (c *ConnCache) reapClosed(addr string, conn Connection) {
+// reapClosed removes the map entry once the connection dies on its own —
+// anything but an explicit Drop. Without it, churn would accumulate entries
+// for long-dead connections forever. Drop/CloseAll delete the entry first,
+// so the identity check makes this a no-op there and it never double-closes
+// or re-fires OnDrop.
+func (c *ConnCache) reapClosed(addr string, conn Conn) {
 	<-conn.Context().Done()
 
 	c.mu.Lock()
@@ -102,8 +130,10 @@ func (c *ConnCache) reapClosed(addr string, conn Connection) {
 	c.mu.Unlock()
 }
 
-// getOnce is the single-flight core of Get.
-func (c *ConnCache) getOnce(ctx context.Context, addr string) (Connection, error) {
+// getOnce is the single-flight core of Get: it returns the cached connection,
+// waits for the shared in-flight dial, or becomes the initiator itself. The
+// OnDial hook fires only on a real dial — cached hits stay silent.
+func (c *ConnCache) getOnce(ctx context.Context, addr string) (Conn, error) {
 	c.mu.Lock()
 
 	if conn := c.conns[addr]; conn != nil {
@@ -128,7 +158,7 @@ func (c *ConnCache) getOnce(ctx context.Context, addr string) (Connection, error
 		return call.conn, nil
 	}
 
-	call := &dialCall{done: make(chan struct{})} //nolint:exhaustruct_v5 // conn and err are filled before done closes
+	call := &dialCall{done: make(chan struct{})} //nolint:exhaustruct_v5 // conn/err are filled before done closes
 	c.pending[addr] = call
 	c.mu.Unlock()
 

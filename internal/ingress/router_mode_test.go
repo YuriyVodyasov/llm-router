@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/YuriyVodyasov/llm-router/internal/ingress/tags"
 	"github.com/YuriyVodyasov/llm-router/internal/membership"
 	"github.com/YuriyVodyasov/llm-router/internal/quicx"
 	"github.com/YuriyVodyasov/llm-router/internal/tunnelfb"
@@ -28,17 +30,34 @@ func fakeOllama(t *testing.T, body string) *httptest.Server {
 	}))
 }
 
-func routerServer(_ *testing.T, ollamaURL string, peers func() []membership.Peer) *server {
-	return &server{
+func routerServer(t *testing.T, ollamaURL string, peers func() []membership.Peer) *server {
+	t.Helper()
+
+	// Mirror newServer: parse the configured URL once so the request builder
+	// only ever reads a non-nil localBase.
+	var localBase *url.URL
+	if ollamaURL != "" {
+		parsed, err := url.Parse(ollamaURL)
+		require.NoError(t, err, "parse local Ollama URL")
+
+		localBase = parsed
+	}
+
+	srv := &server{
 		cfg: Config{
 			LocalOllamaURL: ollamaURL,
 			SelfModels:     func() []tunnelfb.ModelEntry { return nil },
 			Peers:          peers,
 		},
-		peers:   quicx.NewConnCache(nil, false),
-		client:  &http.Client{Timeout: 5 * time.Second},
-		maxBody: MaxBodyDefault,
+		localBase:   localBase,
+		pullFlights: make(map[string]*pullFlight),
+		peers:       quicx.NewConnCache(nil, false),
+		client:      &http.Client{Timeout: 5 * time.Second},
+		maxBody:     MaxBodyDefault,
 	}
+	srv.tags = tags.New(srv, tags.DefaultTTL)
+
+	return srv
 }
 
 func TestProxyLocalStreamsAndCopiesHeaders(t *testing.T) {
@@ -54,7 +73,7 @@ func TestProxyLocalStreamsAndCopiesHeaders(t *testing.T) {
 	req.RequestURI = "/api/generate?keep_alive=5m"
 
 	start := time.Now()
-	srv.proxyLocal(rec, req, []byte(`{"model":"llama3.2","prompt":"hi"}`), true, start)
+	srv.proxyLocalAttempt(rec, req, []byte(`{"model":"llama3.2","prompt":"hi"}`), true, start, true)
 
 	res := rec.Result()
 

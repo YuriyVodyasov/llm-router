@@ -5,70 +5,18 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"log/slog"
 	"time"
 )
 
-// Setting is one cluster/node setting. Version is a monotonic counter that every
-// local write bumps; Writer records the producing node so replicated merges have a
-// deterministic final tiebreak.
+// Setting is one cluster/node setting with its replicated write metadata.
+// UpdatedAt (HLC, unix nanos) orders writes — later wins; Version is a per-key
+// counter and tiebreak below the stamp; Writer and Value make the order total.
 type Setting struct {
 	Key       string    `json:"key"`
 	Value     string    `json:"value"`
 	Version   uint64    `json:"version"`
 	Writer    string    `json:"writer"`
 	UpdatedAt time.Time `json:"updated_at"`
-}
-
-// migrateSettingsWriter adds the writer column to settings tables created by
-// older versions of the schema (idempotent, no-op when already present).
-func migrateSettingsWriter(ctx context.Context, db *sql.DB) error {
-	rows, err := db.QueryContext(ctx, `PRAGMA table_info(settings)`)
-	if err != nil {
-		return fmt.Errorf("inspect settings table: %w", err)
-	}
-
-	defer func() { _ = rows.Close() }()
-
-	var hasWriter bool
-
-	for rows.Next() {
-		var (
-			cid       int
-			name      string
-			ctype     string
-			notNull   int
-			dfltValue any
-			pk        int
-		)
-
-		err = rows.Scan(&cid, &name, &ctype, &notNull, &dfltValue, &pk)
-		if err != nil {
-			return fmt.Errorf("scan settings columns: %w", err)
-		}
-
-		if name == "writer" {
-			hasWriter = true
-		}
-	}
-
-	err = rows.Err()
-	if err != nil {
-		return fmt.Errorf("list settings columns: %w", err)
-	}
-
-	if hasWriter {
-		return nil
-	}
-
-	_, err = db.ExecContext(ctx, `ALTER TABLE settings ADD COLUMN writer TEXT NOT NULL DEFAULT ''`)
-	if err != nil {
-		return fmt.Errorf("add writer column: %w", err)
-	}
-
-	slog.Info("store: migrated settings table: added writer column")
-
-	return nil
 }
 
 // GetSetting returns the stored setting; found is false when absent.
@@ -140,11 +88,14 @@ func (s *Store) Settings(ctx context.Context) ([]Setting, error) {
 }
 
 // PutSetting upserts the value with a monotonic version and this node's writer
-// stamp. The version bump is atomic inside the single statement (held under the
-// write lock); the blind in-statement increment — not a CAS form — is the
-// loop-free guarantee since no caller supplies an expected version.
+// stamp for replicated conflict resolution. The version bump is atomic inside
+// the single upsert statement (a fresh key starts at 1, an existing row advances
+// by exactly one while the write lock is held) — a non-monotonic version corrupts
+// the LWW tiebreak. The winning write is ordered by the HLC stamp, not the
+// version: ordering by it would let a chatty node reject a later write from a
+// quiet one (P1-B).
 func (s *Store) PutSetting(ctx context.Context, key, value, writer string) (Setting, error) {
-	now := time.Now()
+	stamp := s.nextStamp()
 
 	const upsert = `
 INSERT INTO settings (key, value, version, writer, updated_at) VALUES (?, ?, 1, ?, ?)
@@ -155,26 +106,85 @@ RETURNING version
 
 	var version uint64
 
-	err := s.db.QueryRowContext(ctx, upsert, key, value, writer, now.UnixNano()).Scan(&version)
+	err := s.db.QueryRowContext(ctx, upsert, key, value, writer, stamp).Scan(&version)
 	if err != nil {
 		return Setting{}, fmt.Errorf("write setting %q: %w", key, err)
 	}
 
 	s.settingsGen.Add(1)
 
-	return Setting{Key: key, Value: value, Version: version, Writer: writer, UpdatedAt: now}, nil
+	return Setting{Key: key, Value: value, Version: version, Writer: writer, UpdatedAt: time.Unix(0, stamp)}, nil
 }
 
-// MergeRemoteSetting applies a setting from a peer last-writer-wins: higher
-// version wins, ties break by newer UpdatedAt then greater Writer. The winner is
-// stored verbatim (no local bump) so replicas converge identically.
-func (s *Store) MergeRemoteSetting(ctx context.Context, remote Setting) (bool, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+// nextStamp returns the stamp for a local settings write: the wall clock, but
+// never at or below the highest stamp this node has issued or observed. The
+// strict monotonicity makes "last writer wins" mean "the write that happened
+// after the other", not "the node that wrote most often".
+func (s *Store) nextStamp() int64 {
+	wall := s.now().UnixNano()
+
+	for {
+		last := s.settingsClock.Load()
+
+		next := max(wall, last+1)
+
+		if s.settingsClock.CompareAndSwap(last, next) {
+			return next
+		}
+	}
+}
+
+// observeStamp folds a peer's stamp into the local clock so any write this
+// node issues afterwards sorts strictly after the observed one (HLC causality).
+// A stamp more than maxClockSkew in the future is clamped, and the clamped
+// value is NOT written back — rewriting it would change the row's identity and
+// make the two sides churn forever.
+func (s *Store) observeStamp(stamp int64) {
+	stamp = min(stamp, s.now().Add(maxClockSkew).UnixNano())
+
+	for {
+		last := s.settingsClock.Load()
+		if stamp <= last {
+			return
+		}
+
+		if s.settingsClock.CompareAndSwap(last, stamp) {
+			return
+		}
+	}
+}
+
+// seedSettingsClock starts the clock at the highest stamp already stored, so a
+// restart — or a restored/cloned node.db — never issues stamps below rows it
+// already holds. Without the seed a backward clock step (NTP correction, VM
+// resume) would make this node's own rows un-winnable (P2-S).
+func (s *Store) seedSettingsClock(ctx context.Context) error {
+	var highest sql.NullInt64
+
+	err := s.db.QueryRowContext(ctx, `SELECT MAX(updated_at) FROM settings`).Scan(&highest)
 	if err != nil {
-		return false, fmt.Errorf("begin tx: %w", err)
+		return fmt.Errorf("read highest settings stamp: %w", err)
 	}
 
-	defer func() { _ = tx.Rollback() }()
+	if highest.Valid {
+		s.observeStamp(highest.Int64)
+	}
+
+	return nil
+}
+
+// mergeOne applies a single remote setting inside tx, last-writer-wins. An
+// empty key is skipped silently and the HLC stamp is observed inside the helper,
+// so an empty-key skip never advances the clock. The transaction is IMMEDIATE:
+// a deferred read-then-write dies with SQLITE_BUSY_SNAPSHOT (not retried by
+// busy_timeout) when another connection commits in between — the row would be
+// dropped silently.
+func (s *Store) mergeOne(ctx context.Context, tx *sql.Tx, remote Setting) (bool, error) {
+	if remote.Key == "" {
+		return false, nil
+	}
+
+	s.observeStamp(remote.UpdatedAt.UnixNano())
 
 	var (
 		value      string
@@ -183,7 +193,7 @@ func (s *Store) MergeRemoteSetting(ctx context.Context, remote Setting) (bool, e
 		updatedAtN int64
 	)
 
-	err = tx.QueryRowContext(ctx,
+	err := tx.QueryRowContext(ctx,
 		`SELECT value, version, writer, updated_at FROM settings WHERE key = ?`,
 		remote.Key).Scan(&value, &version, &writer, &updatedAtN)
 
@@ -218,6 +228,32 @@ ON CONFLICT(key) DO UPDATE SET
 		return false, fmt.Errorf("merge setting %q: %w", remote.Key, err)
 	}
 
+	return true, nil
+}
+
+// MergeRemoteSetting applies a setting received from a peer last-writer-wins:
+// the later HLC stamp wins, a tie breaks by higher Version, then by the
+// lexicographically greater Writer, then by the lexicographically greater
+// Value (see remoteWins for why the last two keys are mandatory). The winning
+// row is stored verbatim (no local version bump), so replicas converge to
+// identical content. changed reports whether the local row was updated.
+func (s *Store) MergeRemoteSetting(ctx context.Context, remote Setting) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("begin tx: %w", err)
+	}
+
+	defer func() { _ = tx.Rollback() }()
+
+	changed, err := s.mergeOne(ctx, tx, remote)
+	if err != nil {
+		return false, err
+	}
+
+	if !changed {
+		return false, nil
+	}
+
 	err = tx.Commit()
 	if err != nil {
 		return false, fmt.Errorf("commit merged setting %q: %w", remote.Key, err)
@@ -229,9 +265,9 @@ ON CONFLICT(key) DO UPDATE SET
 }
 
 // MergeRemoteSettings applies a batch of remote settings in a single
-// transaction, each last-writer-wins. Returns how many rows changed.
-//
-//nolint:funlen,cyclop // batch merges many rows in one TX
+// transaction, merging each last-writer-wins. It returns how many rows were
+// updated. On any error the transaction is rolled back and the returned
+// count is 0 — the count is only meaningful on success.
 func (s *Store) MergeRemoteSettings(ctx context.Context, remotes []Setting) (int, error) {
 	if len(remotes) == 0 {
 		return 0, nil
@@ -247,57 +283,19 @@ func (s *Store) MergeRemoteSettings(ctx context.Context, remotes []Setting) (int
 	changed := 0
 
 	for _, remote := range remotes {
-		if remote.Key == "" {
-			continue
-		}
-
-		var (
-			value      string
-			version    uint64
-			writer     string
-			updatedAtN int64
-		)
-
-		err = tx.QueryRowContext(ctx,
-			`SELECT value, version, writer, updated_at FROM settings WHERE key = ?`,
-			remote.Key).Scan(&value, &version, &writer, &updatedAtN)
-
-		switch {
-		case errors.Is(err, sql.ErrNoRows):
-		case err != nil:
-			return changed, fmt.Errorf("read setting %q for merge: %w", remote.Key, err)
-		default:
-			local := Setting{
-				Key:       remote.Key,
-				Value:     value,
-				Version:   version,
-				Writer:    writer,
-				UpdatedAt: time.Unix(0, updatedAtN),
-			}
-
-			if !remoteWins(local, remote) {
-				continue
-			}
-		}
-
-		const upsert = `
-INSERT INTO settings (key, value, version, writer, updated_at) VALUES (?, ?, ?, ?, ?)
-ON CONFLICT(key) DO UPDATE SET
-	value = excluded.value, version = excluded.version, writer = excluded.writer, updated_at = excluded.updated_at
-`
-
-		_, err = tx.ExecContext(ctx, upsert,
-			remote.Key, remote.Value, remote.Version, remote.Writer, remote.UpdatedAt.UnixNano())
+		ok, err := s.mergeOne(ctx, tx, remote)
 		if err != nil {
-			return changed, fmt.Errorf("merge setting %q: %w", remote.Key, err)
+			return 0, err
 		}
 
-		changed++
+		if ok {
+			changed++
+		}
 	}
 
 	err = tx.Commit()
 	if err != nil {
-		return changed, fmt.Errorf("commit merged settings: %w", err)
+		return 0, fmt.Errorf("commit merged settings: %w", err)
 	}
 
 	if changed > 0 {
@@ -308,14 +306,23 @@ ON CONFLICT(key) DO UPDATE SET
 }
 
 // remoteWins reports whether remote beats local under last-writer-wins.
+// The comparison order is (UpdatedAt, Version, Writer, Value): the stamp comes
+// first because that is what "last writer" means (ordering by Version first was
+// version-dominance, P1-B); Version stays as a tiebreak under the stamp; Writer
+// and Value close the order so replicas with the same (stamp, version, writer)
+// but different values still converge (P1-C).
 func remoteWins(local, remote Setting) bool {
-	if remote.Version != local.Version {
-		return remote.Version > local.Version
-	}
-
 	if !remote.UpdatedAt.Equal(local.UpdatedAt) {
 		return remote.UpdatedAt.After(local.UpdatedAt)
 	}
 
-	return remote.Writer > local.Writer
+	if remote.Version != local.Version {
+		return remote.Version > local.Version
+	}
+
+	if remote.Writer != local.Writer {
+		return remote.Writer > local.Writer
+	}
+
+	return remote.Value > local.Value
 }

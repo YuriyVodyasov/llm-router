@@ -11,20 +11,27 @@ import (
 	"github.com/YuriyVodyasov/llm-router/internal/store"
 )
 
-// DefaultEventQueueSize bounds the routing-history writer's queue; a full queue
-// drops events (counted) so the request path never blocks.
-const DefaultEventQueueSize = 256
+const (
+	// DefaultEventQueueSize bounds the async routing-history writer's queue; when
+	// full, new events are dropped (counted) rather than blocking the request path.
+	DefaultEventQueueSize = 256
 
-const defaultEventFlushInterval = time.Second
+	// defaultEventFlushInterval is the max dwell in the writer queue before a
+	// partial batch is flushed, so an idle node does not hold events indefinitely.
+	defaultEventFlushInterval = time.Second
 
-const defaultEventBatchSize = 128
+	// defaultEventBatchSize is how many events accumulate before a batch flushes,
+	// amortizing the per-append prune so the hot path pays for it rarely.
+	defaultEventBatchSize = 128
 
-// flushTimeout bounds a single batched write; the fresh context lets a flush
-// finish even after the lifecycle context is canceled.
-const flushTimeout = 5 * time.Second
+	// flushTimeout bounds a single batched write; the per-flush context is built
+	// fresh so a flush still completes after the lifecycle context is canceled.
+	flushTimeout = 5 * time.Second
+)
 
-// eventLog is the async, drop-on-full routing-history writer. A background
-// worker drains and flushes in batches so the hot path never touches the DB.
+// eventLog is the async, drop-on-full routing-history writer. record is the
+// non-blocking seam the ingress calls; a background worker drains the queue
+// and flushes in batches so the hot path never touches the database.
 //
 //nolint:containedctx // the worker's own lifetime context; the writer is a long-lived loop
 type eventLog struct {
@@ -43,8 +50,9 @@ type eventLog struct {
 	cancel    context.CancelFunc
 }
 
-// newEventLog builds the routing-history writer over db. The worker starts
-// later with run; drain stops it and flushes the tail.
+// newEventLog builds a routing-history writer over db with an empty, bounded
+// queue. The worker starts later with run so callers can enqueue first;
+// drain stops it and flushes the tail.
 func newEventLog(db *store.Store) *eventLog {
 	ctx, cancel := context.WithCancel(context.Background())
 
@@ -58,8 +66,10 @@ func newEventLog(db *store.Store) *eventLog {
 	}
 }
 
-// record enqueues an event without blocking; a full queue drops (and counts)
-// it so saturation is observable. The background worker does the write.
+// record enqueues an event without blocking: a full queue drops it (the
+// routing history is a diagnostic convenience, not a correctness path) and
+// counts the drop so saturation is observable. The background worker does the
+// write.
 func (l *eventLog) record(e store.RouteEvent) {
 	select {
 	case l.events <- e:
@@ -74,13 +84,14 @@ func (l *eventLog) dropped() uint64 {
 	return l.drops.Load()
 }
 
-// run starts the drain worker exactly once.
+// run starts the drain worker exactly once; it flushes a batch when it reaches
+// flushN events or the flush interval elapses.
 func (l *eventLog) run() {
 	l.startOnce.Do(func() { l.wg.Go(l.loop) })
 }
 
-// drain stops the worker and waits for it to flush whatever remains; it runs
-// before the store closes. Safe when run was never called.
+// drain stops the worker and waits for it to flush whatever remains, so it
+// runs before the store closes. Safe to call when run was never called.
 func (l *eventLog) drain() {
 	l.run()
 	l.cancel()
@@ -99,7 +110,8 @@ func (l *eventLog) loop() {
 		case <-l.ctx.Done():
 			// A stop may race a producer enqueuing its last event: drain the
 			// buffered tail non-blockingly first so a decision made just before
-			// stop is not lost; later producers are dropped (counted).
+			// stop is not lost. A producer starting after this point is dropped
+			// (the diagnostic path, not correctness), which the drop counter covers.
 			for {
 				select {
 				case e := <-l.events:

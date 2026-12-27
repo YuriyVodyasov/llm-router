@@ -38,6 +38,9 @@ func (t *Table) Snapshots(now time.Time) []store.PeerSnapshot {
 // not proven alive: LastSeen stays zero until discovery/state sync contacts
 // them again, so Alive() excludes them from routing right away.
 func (t *Table) RestoreFromSnapshots(snaps []store.PeerSnapshot) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
 	for _, snap := range snaps {
 		if snap.ID == "" || snap.ID == t.selfID {
 			continue
@@ -56,11 +59,9 @@ func (t *Table) RestoreFromSnapshots(snaps []store.PeerSnapshot) {
 			state = decoded
 		}
 
-		t.mu.Lock()
-
-		t.markDirty()
-
 		if _, exists := t.peers[snap.ID]; !exists {
+			t.markDirty()
+
 			t.peers[snap.ID] = &Peer{
 				ID:             snap.ID,
 				Addr:           snap.Addr,
@@ -72,7 +73,5 @@ func (t *Table) RestoreFromSnapshots(snaps []store.PeerSnapshot) {
 				loadObservedAt: time.Time{},
 			}
 		}
-
-		t.mu.Unlock()
 	}
 }

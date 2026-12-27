@@ -1,7 +1,12 @@
-// Package discovery announces a node on the LAN and discovers peers via mDNS
-// (_ollama-tunnel._udp) and a UDP broadcast fallback, each carrying only a
-// lightweight Announcement; discovery answers "who exists", full state sync
-// happens over QUIC.
+// Package discovery announces a node on the LAN and discovers peers.
+//
+// Two transports run in parallel (see docs/architecture.md):
+//   - mDNS/DNS-SD service records (_ollama-tunnel._udp);
+//   - UDP broadcast fallback for segments where mDNS is unavailable.
+//
+// Both carry the same lightweight Announcement {node id, QUIC port,
+// generation}. Full state exchange happens over QUIC in the membership
+// phase — discovery only answers "who exists".
 package discovery
 
 import (
@@ -11,6 +16,7 @@ import (
 	"time"
 )
 
+// Service identity and defaults.
 const (
 	serviceType        = "_ollama-tunnel._udp"
 	serviceDomain      = "local."
@@ -18,8 +24,9 @@ const (
 	defaultBroadcastIP = "255.255.255.255"
 )
 
-// Announcement is the "I exist" message: enough to open a QUIC connection.
-// Addr is not serialized — each transport derives it from its protocol metadata.
+// Announcement is the light "I exist" message: enough to open a QUIC
+// connection; the payload of the exchange is state sync's job. Addr is not
+// serialized — each transport derives it from its own protocol metadata.
 type Announcement struct {
 	NodeID string `json:"id"`
 	Port   int    `json:"quic_port"`
@@ -51,10 +58,9 @@ func (c Config) period() time.Duration {
 	return defaultPeriod
 }
 
-// Serve runs both transports until ctx is done. onAnnouncement runs in
-// transport goroutines, must be concurrency-safe, and must ignore this node's
-// own ID; transport failures are logged, not fatal (a broken LAN path must
-// not take the node down), so Serve returns only when ctx is canceled.
+// Serve runs both transports until ctx is done. onAnnouncement is called from
+// transport goroutines — it must be safe for concurrent use and must ignore
+// the local node's own ID. Transport-level failures are logged, not fatal.
 func Serve(ctx context.Context, cfg Config, onAnnouncement func(Announcement)) {
 	announce := func() Announcement {
 		return Announcement{NodeID: cfg.NodeID, Port: cfg.QUICPort, Gen: cfg.Gen(), Addr: ""}
@@ -77,7 +83,12 @@ func Serve(ctx context.Context, cfg Config, onAnnouncement func(Announcement)) {
 	wg.Wait()
 }
 
+// broadcastLoop periodically floods announcements over UDP broadcast.
 func broadcastLoop(ctx context.Context, cfg Config, announce func() Announcement, onAnnouncement func(Announcement)) {
+	if cfg.BroadcastPort == 0 {
+		return // broadcast disabled (documented contract)
+	}
+
 	listener, err := listenUDP(cfg.BroadcastPort)
 	if err != nil {
 		slog.Warn("discovery: udp listener disabled", "error", err)
@@ -115,6 +126,7 @@ func broadcastLoop(ctx context.Context, cfg Config, announce func() Announcement
 	}
 }
 
+// mdnsLoop registers this node and browses for peers until ctx is done.
 func mdnsLoop(
 	ctx context.Context,
 	cfg Config,

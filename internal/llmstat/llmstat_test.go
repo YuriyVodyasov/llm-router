@@ -7,10 +7,18 @@ import (
 )
 
 func TestSampleDelegatesToRunProbe(t *testing.T) {
+	orig := runProbe
+	t.Cleanup(func() { runProbe = orig })
+
+	// Inject the probe: the Linux default reads this host's /proc and would
+	// find whatever llama-server the machine is running right now.
+	want := Snapshot{SlotsBusy: 1, SlotsTotal: 2, VRAMUsedMB: 8192, VRAMTotalMB: 16384}
+	runProbe = func() (Snapshot, bool) { return want, true }
+
 	probe, ok := Sample()
 
-	assert.Equal(t, Snapshot{}, probe, "D-1 stub reports no signal")
-	assert.False(t, ok, "no-signal reading must not announce a snapshot")
+	assert.Equal(t, want, probe, "Sample must return the probe's reading")
+	assert.True(t, ok, "Sample must return the probe's ok")
 }
 
 func TestRunProbeSeamInjectable(t *testing.T) {

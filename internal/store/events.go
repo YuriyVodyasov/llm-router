@@ -6,20 +6,23 @@ import (
 	"time"
 )
 
-// maxEvents is the routing-history table cap: only the newest maxEvents
-// rows are kept.
-const maxEvents = 5000
+const (
+	// maxEvents bounds the routing-history table: a prune keeps only the newest maxEvents rows so the log cannot grow
+	// unbounded on a long-lived node.
+	maxEvents = 5000
 
-// insertStmt is the per-row routing-history insert.
-const insertStmt = `INSERT INTO events (ts, action, reason, model, target) VALUES (?, ?, ?, ?, ?)`
+	// insertStmt is the per-row routing-history insert; the store keeps the table single-writer (MaxOpenConns=1), so all
+	// writes share one transaction.
+	insertStmt = `INSERT INTO events (ts, action, reason, model, target) VALUES (?, ?, ?, ?, ?)`
 
-// pruneStmt drops everything older than the newest maxEvents.
-const pruneStmt = `DELETE FROM events WHERE id IN (
-	SELECT id FROM events ORDER BY id DESC LIMIT -1 OFFSET ?
-)`
+	// pruneStmt drops everything older than the newest maxEvents in one statement: ids are AUTOINCREMENT (monotone) and
+	// the table always holds a suffix of the id sequence, so "keep the newest maxEvents" is a single range delete —
+	// O(deleted) through the primary key, not an O(maxEvents) index scan.
+	pruneStmt = `DELETE FROM events WHERE id <= (SELECT MAX(id) FROM events) - ?`
+)
 
-// RouteEvent is one recorded routing decision, stored locally for the console's
-// history view; not replicated to peers.
+// RouteEvent is one recorded routing decision. It is written on the node where the request arrived and read back for
+// the console's history view; it is not replicated to peers.
 type RouteEvent struct {
 	ID     int64     `json:"id"`
 	Time   time.Time `json:"time"`
@@ -29,17 +32,15 @@ type RouteEvent struct {
 	Target string    `json:"target"` // peer id for "remote", "local" otherwise
 }
 
-// AppendEvent records one routing decision, pruning the oldest rows beyond
-// maxEvents to keep the table bounded. It is a thin wrapper over the batched
-// path; prefer AppendAndPruneBatch on the hot path.
+// AppendEvent records one routing decision, pruning the oldest rows beyond maxEvents to keep the table bounded. It is
+// a thin wrapper over the batched path; prefer AppendAndPruneBatch on the hot path.
 func (s *Store) AppendEvent(ctx context.Context, e RouteEvent) error {
 	return s.insertAndPrune(ctx, []RouteEvent{e})
 }
 
-// AppendAndPruneBatch records a batch of routing decisions and prunes the table
-// once, all in a single transaction. Batching amortizes the full-table prune
-// and bounds the per-batch commit cost, off the request hot path (the async
-// logger calls this, not AppendEvent).
+// AppendAndPruneBatch records a batch of routing decisions and prunes the table once, all in a single transaction.
+// Batching amortizes the prune and bounds the per-batch commit cost, off the request hot path (the async logger calls
+// this, not AppendEvent).
 func (s *Store) AppendAndPruneBatch(ctx context.Context, events []RouteEvent) error {
 	if len(events) == 0 {
 		return nil
@@ -56,8 +57,15 @@ func (s *Store) insertAndPrune(ctx context.Context, events []RouteEvent) error {
 
 	defer func() { _ = tx.Rollback() }()
 
+	stmt, err := tx.PrepareContext(ctx, insertStmt)
+	if err != nil {
+		return fmt.Errorf("prepare events insert: %w", err)
+	}
+
+	defer func() { _ = stmt.Close() }()
+
 	for _, e := range events {
-		_, err := tx.ExecContext(ctx, insertStmt,
+		_, err := stmt.ExecContext(ctx,
 			e.Time.UnixMilli(), e.Action, e.Reason, e.Model, e.Target,
 		)
 		if err != nil {
@@ -73,9 +81,14 @@ func (s *Store) insertAndPrune(ctx context.Context, events []RouteEvent) error {
 	return tx.Commit()
 }
 
-// Events returns the most recent routing decisions, newest first, capped at
-// limit.
+// Events returns the most recent routing decisions, newest first, capped at limit. A limit <= 0 yields an empty
+// result, not an error: a negative limit would otherwise make the make-cap below panic, and SQLite treats LIMIT -1 as
+// "no limit" rather than "empty".
 func (s *Store) Events(ctx context.Context, limit int) ([]RouteEvent, error) {
+	if limit <= 0 {
+		return []RouteEvent{}, nil
+	}
+
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, ts, action, reason, model, target
 		 FROM events ORDER BY id DESC LIMIT ?`,

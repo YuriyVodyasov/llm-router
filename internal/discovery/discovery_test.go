@@ -221,25 +221,9 @@ func TestConfigPeriodDefault(t *testing.T) {
 	assert.Equal(t, 5*time.Second, cfg.period())
 }
 
-func freeUDPPort(t *testing.T) int {
-	t.Helper()
-
-	conn, err := net.ListenUDP("udp", &net.UDPAddr{Port: 0})
-	require.NoError(t, err)
-
-	defer conn.Close()
-
-	localAddr, ok := conn.LocalAddr().(*net.UDPAddr)
-	require.True(t, ok)
-
-	return localAddr.Port
-}
-
 func TestServeRunsUntilContextDone(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
 	defer cancel()
-
-	broadcastPort := freeUDPPort(t)
 
 	done := make(chan struct{})
 
@@ -248,7 +232,7 @@ func TestServeRunsUntilContextDone(t *testing.T) {
 			NodeID:        "test-node",
 			QUICPort:      4433,
 			Gen:           func() uint64 { return 1 },
-			BroadcastPort: broadcastPort,
+			BroadcastPort: 0, // broadcast disabled: the test only checks Serve returns
 		}, func(Announcement) {})
 		close(done)
 	}()

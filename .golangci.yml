@@ -55,7 +55,7 @@ linters:
         - error
         - empty
         - stdlib
-        - "^github.com/YuriyVodyasov/llm-router/internal/quicx.Connection$"
+        - "^github.com/YuriyVodyasov/llm-router/internal/quicx.Conn$"
     tagliatelle:
       case:
         rules:

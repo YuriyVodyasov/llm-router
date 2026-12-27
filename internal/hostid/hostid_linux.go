@@ -7,8 +7,9 @@ import (
 	"strings"
 )
 
-// platformMachineID reads the systemd (then D-Bus) machine id, stable across
-// reboots; image clones keep it, which is what boot-time binding catches.
+// platformMachineID reads the systemd machine id, falling back to the D-Bus
+// copy. Both are stable across reboots; image-based clones keep the value,
+// which is exactly what the boot-time binding is built to catch.
 func platformMachineID() string {
 	for _, path := range []string{"/etc/machine-id", "/var/lib/dbus/machine-id"} {
 		raw, err := os.ReadFile(path)

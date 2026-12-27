@@ -8,10 +8,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
 	"github.com/YuriyVodyasov/llm-router/internal/discovery"
 	"github.com/YuriyVodyasov/llm-router/internal/membership"
+	"github.com/YuriyVodyasov/llm-router/internal/metrics"
 	"github.com/YuriyVodyasov/llm-router/internal/mtls"
 	"github.com/YuriyVodyasov/llm-router/internal/occupied"
 	"github.com/YuriyVodyasov/llm-router/internal/router"
@@ -49,12 +51,10 @@ func testNode(t *testing.T) *Node {
 		nodeVer:         "test",
 		userMachine:     false,
 		ollamaURL:       "",
-		quicPort:        0,
-		broadcastPort:   0,
 		occupied:        detector,
 		shared:          atomic.Bool{},
 		routingTable:    atomic.Pointer[router.RoutingTable]{},
-		localIP:         nil,
+		selfAddr:        "",
 		Manager:         nil,
 		plane:           nil,
 		rotation:        nil,
@@ -117,19 +117,12 @@ func TestStartWiresSyncerCallbacks(t *testing.T) {
 	require.NotNil(t, n.syncer.OnPeerState, "settings-merge callback must be wired")
 }
 
-// TestSelfAddrPairsLocalIPWithQuicPort guards the console self-row address:
-// the advertised host:port is the supplied local IP joined to the announced
-// QUIC port, and degrades to "" when no local IP is resolvable.
-func TestSelfAddrPairsLocalIPWithQuicPort(t *testing.T) {
-	n := testNode(t)
-
-	n.localIP = func() string { return "10.0.0.9" }
-	n.quicPort = 4433
-
-	require.Equal(t, "10.0.0.9:4433", n.SelfAddr())
-
-	n.localIP = func() string { return "" }
-	require.Empty(t, n.SelfAddr(), "unresolvable local IP yields empty self address")
+// TestJoinSelfAddr guards the console self-row address: the advertised
+// host:port is the local IP joined to the announced QUIC port, and degrades
+// to "" when no local IP is resolvable.
+func TestJoinSelfAddr(t *testing.T) {
+	require.Equal(t, "10.0.0.9:4433", joinSelfAddr("10.0.0.9", 4433))
+	require.Empty(t, joinSelfAddr("", 4433), "empty host yields empty self address")
 }
 
 // TestCurrentStateCarriesShareFlag: the self-announcement reflects the share
@@ -244,7 +237,9 @@ func TestOnSelfCollisionRotatesOncePerCooldown(t *testing.T) {
 	original := n.SelfID()
 	require.NotEmpty(t, original)
 
-	n.rotation.onSelfCollision("first sighting")
+	conflictsBefore := testutil.ToFloat64(metrics.IdentityConflicts)
+
+	n.rotation.onSelfCollision(ctx, "first sighting")
 
 	rotated := n.SelfID()
 	require.NotEqual(t, original, rotated, "id must rotate on collision")
@@ -262,9 +257,37 @@ func TestOnSelfCollisionRotatesOncePerCooldown(t *testing.T) {
 	require.Equal(t, peerCount, n.table.Len(), "rotated id is the new self")
 
 	// Cooldown suppresses an immediate second rotation.
-	n.rotation.onSelfCollision("second sighting")
+	n.rotation.onSelfCollision(ctx, "second sighting")
 	require.Equal(t, rotated, n.SelfID())
-	require.Equal(t, "second sighting", n.rotation.last.Load())
+	require.InDelta(t, conflictsBefore+2, testutil.ToFloat64(metrics.IdentityConflicts), 0,
+		"both sightings must be counted, cooldown suppresses only the rotation")
+}
+
+// TestOnSelfCollisionReleasesCooldownOnFailure: a rotation that fails on the
+// DB write (here: a canceled ctx aborts the tx) must not burn the cooldown —
+// otherwise a transient failure would silence the next sighting for the whole
+// window. The claim is released, so the next sighting retries.
+func TestOnSelfCollisionReleasesCooldownOnFailure(t *testing.T) {
+	ctx := context.Background()
+	n := testNode(t)
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+
+	n.rotation.onSelfCollision(canceled, "sighting")
+
+	require.True(t, n.rotation.lastRotate.IsZero(),
+		"a failed rotation must release the cooldown claim")
+
+	// The next sighting is not silenced by the failed attempt: it is counted
+	// (and attempted again — it also fails, which is fine, the point is the
+	// cooldown does not swallow it).
+	conflictsBefore := testutil.ToFloat64(metrics.IdentityConflicts)
+
+	n.rotation.onSelfCollision(canceled, "second sighting")
+
+	require.InDelta(t, conflictsBefore+1, testutil.ToFloat64(metrics.IdentityConflicts), 0,
+		"the failed attempt must not suppress the next sighting")
 }
 
 func TestMergePeerStateAppliesAndBumpsGenOnce(t *testing.T) {
@@ -272,9 +295,10 @@ func TestMergePeerStateAppliesAndBumpsGenOnce(t *testing.T) {
 
 	ctx := t.Context()
 
-	// Local replica already holds a newer k1: the incoming copy must lose.
+	// Local replica already holds a newer k1 (later stamp): the incoming copy
+	// must lose. Stamps order writes; the version is only a tiebreak.
 	_, err := n.db.MergeRemoteSetting(ctx,
-		store.Setting{Key: "k1", Value: "newer", Version: 5, Writer: "node-a", UpdatedAt: time.Unix(0, 1)})
+		store.Setting{Key: "k1", Value: "newer", Version: 5, Writer: "node-a", UpdatedAt: time.Unix(10, 0)})
 	require.NoError(t, err)
 
 	incoming := tunnelfb.NodeStateInfo{
@@ -285,7 +309,7 @@ func TestMergePeerStateAppliesAndBumpsGenOnce(t *testing.T) {
 		},
 	}
 
-	n.plane.mergePeerState("peer-b", "127.0.0.1:4433", incoming)
+	n.plane.mergePeerState(ctx, "peer-b", "127.0.0.1:4433", incoming)
 
 	require.EqualValues(t, 2, n.gen.Load(), "one changed row must bump the generation exactly once")
 
@@ -303,7 +327,9 @@ func TestMergePeerStateAppliesAndBumpsGenOnce(t *testing.T) {
 func TestMergePeerStateSkipsEmptyEntriesWithoutBump(t *testing.T) {
 	n := testNode(t)
 
-	n.plane.mergePeerState("peer-b", "127.0.0.1:4433", tunnelfb.NodeStateInfo{
+	ctx := context.Background()
+
+	n.plane.mergePeerState(ctx, "peer-b", "127.0.0.1:4433", tunnelfb.NodeStateInfo{
 		ID:       "peer-b",
 		Settings: []tunnelfb.SettingEntry{{Key: "", Value: "poison", Version: 99, Writer: "node-b"}},
 	})
@@ -411,8 +437,71 @@ func TestWaitLoopsReturnsWhenAllLoopsDrain(t *testing.T) {
 	require.Less(t, elapsed, 2*time.Second, "drained loops must not wait for the budget")
 }
 
-func TestSelfAddrNilLocalIPIsEmpty(t *testing.T) {
+// TestWaitLoopsRacingDiscoveryRestart pins the shutdown race: a rotation
+// restarting discovery (twin recovery from a control stream) must never
+// relaunch a loop after WaitLoops has marked the plane stopped, and must
+// never add to the WaitGroup while it is being waited on. The direct
+// post-stop restart is asserted as a no-op; the concurrent hammer proves
+// the mutex serializes stop() against restartDiscovery (no panic, no
+// WaitGroup misuse).
+func TestWaitLoopsRacingDiscoveryRestart(t *testing.T) {
 	n := testNode(t)
 
-	require.Empty(t, n.SelfAddr(), "nil localIP source yields empty self address")
+	var launches atomic.Int32
+	n.plane.launchDiscovery = func(ctx context.Context) {
+		launches.Add(1)
+		<-ctx.Done()
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	n.plane.mu.Lock()
+	n.plane.clusterCtx = ctx
+	n.plane.discCancel = cancel
+	n.plane.mu.Unlock()
+
+	n.plane.wg.Go(func() { n.plane.launchDiscovery(ctx) })
+	require.Eventually(t, func() bool { return launches.Load() == 1 },
+		2*time.Second, 5*time.Millisecond, "discovery loop must launch")
+
+	stopHammer := make(chan struct{})
+	hammerDone := make(chan struct{})
+	go func() {
+		defer close(hammerDone)
+
+		for {
+			select {
+			case <-stopHammer:
+				return
+			default:
+				n.plane.restartDiscovery()
+			}
+		}
+	}()
+
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer waitCancel()
+
+	n.WaitLoops(waitCtx) // must not panic with a restart in flight
+
+	close(stopHammer)
+	<-hammerDone
+
+	// stop() ran inside WaitLoops: a direct post-stop restart must be a no-op.
+	before := launches.Load()
+	n.plane.restartDiscovery()
+	require.Equal(t, before, launches.Load(), "no discovery loop may launch after WaitLoops")
+
+	cancel()
+	n.plane.wg.Wait()
+}
+
+func TestSelfAddrReturnsCachedValue(t *testing.T) {
+	n := testNode(t)
+
+	require.Empty(t, n.SelfAddr(), "empty cached self address is returned as-is")
+
+	n.selfAddr = "10.0.0.9:4433"
+	require.Equal(t, "10.0.0.9:4433", n.SelfAddr(), "cached self address is returned as-is")
 }

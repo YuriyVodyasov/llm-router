@@ -18,15 +18,13 @@ const (
 )
 
 // PreallocateAnalyzer reports slices that receive append calls later in the
-// same function but were declared without a capacity: slice literals around a
-// known set of values, uncapped make([]T, 0) constructions, and the same
-// values reached through a pointer, a struct field, or an index. A literal
-// proves the author knows the contents up front, so the slice must be sized
-// with make(T, 0, N) instead of growing by doubling copies on every request
-// path; an uncapped make carries no information over a plain nil slice, so it
-// should either carry the known upper bound or be dropped. Loop-based cases
-// are additionally covered by the prealloc linter; this analyzer closes the
-// if-chain, pointer, field and index gaps it cannot see.
+// same function but were declared without a capacity: slice literals, uncapped
+// make([]T, 0) constructions, and the same values reached through a pointer,
+// a struct field, or an index. A literal proves the author knows the contents
+// up front, so the slice must be sized with make(T, 0, N); an uncapped make
+// carries no information over a plain nil slice, so it should carry the known
+// upper bound or be dropped. Loop-based cases are covered by the prealloc
+// linter; this analyzer closes the if-chain, pointer, field and index gaps.
 var PreallocateAnalyzer = &analysis.Analyzer{
 	Name: "preallocate",
 	Doc:  "reports slice literals and uncapped makes later appended to; preallocate with make(T, 0, N)",
@@ -67,10 +65,9 @@ func checkFunc(pass *analysis.Pass, body *ast.BlockStmt) {
 }
 
 // collectSliceDecls finds slice declarations appended to lower in one
-// function: `x := []T{...}`, `x := make([]T, 0)`, both through a pointer
-// (`&`), and struct fields initialized to such values inside a composite
-// literal (`x := T{F: []T{...}}`). Keyed by the declared object so shadowed
-// names never mix.
+// function: `x := []T{...}`, `x := make([]T, 0)`, both through a pointer (`&`),
+// and struct fields initialized to such values inside a composite literal.
+// Keyed by the declared object so shadowed names never mix.
 func collectSliceDecls(pass *analysis.Pass, body *ast.BlockStmt) []sliceDecl {
 	var decls []sliceDecl
 
@@ -152,8 +149,7 @@ func isUncappedMake(pass *analysis.Pass, call *ast.CallExpr) bool {
 // inside a composite literal (optionally behind &) — the declaration side of
 // the append(foo.bar, ...) blind zone. Only keyed elements are tracked;
 // positional struct literals are skipped as unreadable. Each matched field
-// becomes its own decl, keyed by the field's *types.Var so the selector on
-// the append side resolves to the same object.
+// becomes its own decl, keyed by the field's *types.Var.
 func sliceFieldDecls(pass *analysis.Pass, node ast.Node, expr ast.Expr) []sliceDecl {
 	composite, ok := derefAddr(expr).(*ast.CompositeLit)
 	if !ok {
@@ -291,10 +287,9 @@ func reportAppends(pass *analysis.Pass, body *ast.BlockStmt, decls []sliceDecl) 
 
 // appendTargetObject reports whether call is an invocation of the append
 // builtin and resolves its first argument to the object it refers to: a plain
-// variable (x), through a pointer arity (*p), through a selector
-// (foo.bar → the bar field), or through an index (m[k], s[i] → the base
-// variable). Transient slice expressions (append(rules[:idx], ...)) resolve
-// to nothing — no stored target is preallocated there.
+// variable (x), through a pointer arity (*p), through a selector (foo.bar),
+// or through an index (m[k], s[i]). Transient slice expressions resolve to
+// nothing — no stored target is preallocated there.
 func appendTargetObject(pass *analysis.Pass, call *ast.CallExpr) types.Object {
 	builtin, ok := call.Fun.(*ast.Ident)
 	if !ok || pass.TypesInfo.ObjectOf(builtin) != types.Universe.Lookup("append") {

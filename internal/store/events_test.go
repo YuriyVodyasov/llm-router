@@ -179,3 +179,23 @@ func TestEventsPrunedBeyondCap(t *testing.T) {
 	// The newest row is the last one appended.
 	assert.Equal(t, int64(maxEvents+24), list[0].Time.Unix())
 }
+
+func TestEventsNegativeLimitReturnsEmpty(t *testing.T) {
+	st := openTestStore(t)
+
+	ctx := context.Background()
+
+	require.NoError(t, st.AppendEvent(ctx, RouteEvent{
+		Time:   time.Unix(1, 0),
+		Action: "local",
+		Reason: "no-peers",
+		Model:  "m",
+		Target: "local",
+	}))
+
+	for _, limit := range []int{-1, 0} {
+		list, err := st.Events(ctx, limit)
+		require.NoError(t, err, "limit=%d", limit)
+		assert.Empty(t, list, "limit=%d", limit)
+	}
+}

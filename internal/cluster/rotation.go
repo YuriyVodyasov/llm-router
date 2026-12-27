@@ -4,7 +4,6 @@ import (
 	"context"
 	"log/slog"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/YuriyVodyasov/llm-router/internal/metrics"
@@ -12,7 +11,8 @@ import (
 )
 
 // identityRotateCooldown throttles twin-recovery rotations so two clones
-// cannot ping-pong the cluster into endless churn.
+// cannot ping-pong the cluster into endless churn; one rotation per window
+// always converges.
 const identityRotateCooldown = 10 * time.Minute
 
 // rotationConfig wires twin-recovery bookkeeping to the runtime seams that
@@ -31,16 +31,13 @@ type rotationConfig struct {
 	restartDiscovery func()
 }
 
-// rotation owns runtime twin recovery: collision bookkeeping (mutex, cooldown
-// clock, last report) around the fixed decision sequence on injected seams.
+// rotation owns runtime twin recovery: the cooldown bookkeeping around the
+// fixed decision sequence, which itself runs on the injected seams.
 type rotation struct {
 	cfg rotationConfig
 
 	mu         sync.Mutex
 	lastRotate time.Time
-
-	// last is the last collision report (test visibility).
-	last atomic.Value // string
 }
 
 func newRotation(cfg rotationConfig) *rotation {
@@ -48,35 +45,55 @@ func newRotation(cfg rotationConfig) *rotation {
 		cfg:        cfg,
 		mu:         sync.Mutex{},
 		lastRotate: time.Time{},
-		last:       atomic.Value{},
 	}
 }
 
-// onSelfCollision reacts to an identity twin: a metric per sighting, plus a
-// CRITICAL log and a cooldown-bounded id rotation so the operator is not
-// spammed on every sync exchange.
-func (r *rotation) onSelfCollision(detail string) {
-	r.last.Store(detail)
+// rotationBudget bounds the rotation write on the control-stream path — the
+// caller's ctx is the exchange's context, and the DB is the only blocking
+// resource in it.
+const rotationBudget = 5 * time.Second
 
+// onSelfCollision reacts to a detected identity twin: a metric bump per
+// sighting, and a CRITICAL log plus a runtime id rotation bounded by a
+// cooldown so the operator is not spammed on every sync exchange while
+// rotation is throttled.
+//
+// The cooldown is claimed before the write and released on failure: holding
+// r.mu across the DB write would block every other sighting for the whole
+// budget, while releasing the claim on a transient failure lets the next
+// sighting retry.
+func (r *rotation) onSelfCollision(ctx context.Context, detail string) {
 	metrics.IdentityConflicts.Inc()
 
 	r.mu.Lock()
-	defer r.mu.Unlock()
 
 	if time.Since(r.lastRotate) < identityRotateCooldown {
+		r.mu.Unlock()
+
 		return
 	}
 
+	r.lastRotate = time.Now() // claim the slot before the write
+	r.mu.Unlock()
+
 	slog.Warn("cluster: IDENTITY CONFLICT", "detail", detail)
 
-	rotated, err := r.cfg.db.RotateIdentity(context.Background(), r.cfg.hostname, r.cfg.fingerprint)
+	ctx, cancel := context.WithTimeout(ctx, rotationBudget)
+	defer cancel()
+
+	rotated, err := r.cfg.db.RotateIdentity(ctx, r.cfg.hostname, r.cfg.fingerprint)
 	if err != nil {
+		// Release the claim: a transient failure must not silence retries
+		// for the whole cooldown window.
+		r.mu.Lock()
+		r.lastRotate = time.Time{}
+		r.mu.Unlock()
+
 		slog.Error("cluster: identity rotation failed", "error", err)
 
 		return
 	}
 
-	r.lastRotate = time.Now()
 	r.cfg.applyRotated(rotated.ID)
 
 	slog.Warn("cluster: node id rotated", "new_id", rotated.ID)

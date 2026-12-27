@@ -18,6 +18,7 @@ import (
 	"time"
 )
 
+// Errors returned when an mTLS configuration cannot be built.
 var (
 	ErrInvalidCACert = errors.New("invalid CA certificate")
 	ErrUnknownMode   = errors.New("unknown mode")
@@ -26,12 +27,14 @@ var (
 const (
 	dirPerm = 0o755
 
-	// keyFilePerm keeps private keys owner-readable only; certs may be shared.
+	// keyFilePerm keeps private keys readable only by the owner; cert files
+	// (certFilePerm) may be shared with peers.
 	keyFilePerm  = 0o600
 	certFilePerm = 0o644
 
 	certValidity = 365 * 24 * time.Hour
 
+	// serialSize is the byte length of a certificate serial.
 	serialSize = 16
 
 	caCertFile     = "ca.crt"
@@ -48,7 +51,8 @@ const (
 	ingressCommonName = "ingress"
 )
 
-// LoadMTLSConfig loads a server or client mTLS config (mode: "server"/"client").
+// LoadMTLSConfig loads server or client TLS config for mTLS.
+// mode: "server" or "client".
 func LoadMTLSConfig(mode, certFile, keyFile, caFile, serverName string) (*tls.Config, error) {
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
@@ -85,7 +89,7 @@ func LoadMTLSConfig(mode, certFile, keyFile, caFile, serverName string) (*tls.Co
 	return cfg, nil
 }
 
-// DevCertPaths holds the file paths produced by GenerateDevCerts.
+// DevCertPaths holds file paths produced by GenerateDevCerts.
 type DevCertPaths struct {
 	CA         string
 	ServerCert string
@@ -94,8 +98,8 @@ type DevCertPaths struct {
 	ClientKey  string
 }
 
-// GenerateDevCerts creates a CA + server + client cert set for local testing,
-// writing files into dir and returning their paths.
+// GenerateDevCerts creates a CA + server + client certs for local testing.
+// Writes files into dir and returns their paths.
 func GenerateDevCerts(dir string) (*DevCertPaths, error) {
 	err := os.MkdirAll(dir, dirPerm)
 	if err != nil {
@@ -199,6 +203,7 @@ func (m *devCertMaterial) writeTo(dir string) error {
 	return nil
 }
 
+// newCertificate self-signs when no parent is given.
 func newCertificate(
 	tmpl, parentTmpl *x509.Certificate,
 	parentKey *ecdsa.PrivateKey,
@@ -213,7 +218,7 @@ func newCertificate(
 	}
 
 	// A random serial keeps regenerated dev certs from colliding across
-	// machines sharing the same template.
+	// machines that share the same template.
 	tmpl.SerialNumber = randomSerial()
 
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, parentTmpl, &key.PublicKey, parentKey)
@@ -224,6 +229,7 @@ func newCertificate(
 	return key, der, nil
 }
 
+// randomSerial returns a 16-byte positive serial for a certificate.
 func randomSerial() *big.Int {
 	var serial [serialSize]byte
 

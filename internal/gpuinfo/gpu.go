@@ -6,6 +6,9 @@
 // report an empty snapshot.
 package gpuinfo
 
+import "github.com/YuriyVodyasov/llm-router/internal/units"
+
+// Vendor names reported by the backends.
 const (
 	VendorNVIDIA = "nvidia"
 	VendorAMD    = "amd"
@@ -23,7 +26,8 @@ type Device struct {
 	VRAMUsedMB  uint64 // MiB
 }
 
-// Summary is the per-node aggregate carried in NodeState and shown in the console.
+// Summary aggregates a snapshot into the per-node numbers carried in
+// NodeState and shown in the console.
 type Summary struct {
 	Count       int
 	Name        string // primary (largest VRAM) device, "" when none
@@ -32,7 +36,8 @@ type Summary struct {
 	VRAMUsedMB  uint64
 }
 
-// Summarize folds devices into totals; ties on the largest VRAM keep the first device.
+// Summarize folds devices into cluster-facing totals; ties on the largest
+// VRAM keep the first device as the representative name.
 func Summarize(devices []Device) Summary {
 	summary := Summary{
 		Count:       len(devices),
@@ -68,10 +73,11 @@ func Summarize(devices []Device) Summary {
 	return summary
 }
 
+// clampUint8 caps a raw utilization reading to the 0..100 percentage range
+// reported to the cluster. Shared by every backend (AMD/NVML on Linux, Apple
+// Metal on darwin); it lives here because it is platform-agnostic.
 func clampUint8(val uint64) uint8 {
-	const maxPercent = 100
-
-	capped := min(val, maxPercent)
+	capped := min(val, units.MaxPercent)
 
 	return uint8(capped)
 }

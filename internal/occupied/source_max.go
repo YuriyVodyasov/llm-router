@@ -5,18 +5,21 @@ import (
 	"errors"
 )
 
-// MaxSource reports the highest utilization among its children, so a busy GPU
-// engages an idle-CPU node and vice versa. Child errors never mask values.
+// MaxSource reports the highest utilization among its children, so a busy
+// GPU occupies an idle-CPU node and vice versa (the CPU+GPU heuristic from
+// docs/roadmap.md). Child errors never mask values from the others.
 type MaxSource struct {
 	sources []Source
 }
 
+// NewMaxSource combines the given sources into one.
 func NewMaxSource(sources ...Source) *MaxSource {
 	return &MaxSource{sources: sources}
 }
 
-// Next returns the max across children with a reading this tick (warm-up skips
-// don't contribute); an error is returned only when every child failed.
+// Next returns the maximum across children that produced a reading this tick;
+// children skipping their warm-up simply do not contribute yet. An error is
+// returned only when every child failed.
 func (m *MaxSource) Next(ctx context.Context) (float64, bool, error) {
 	var (
 		best  float64

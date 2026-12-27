@@ -1,22 +1,11 @@
 // Package noconcat implements go/analysis analyzers for hot-path allocation
-// discipline:
+// discipline: noconcat flags string self-concatenation inside loops (`s += x`
+// rebuilds the string each iteration); preallocate flags slice literals
+// appended to later (size with make(T, 0, N) instead of growing by doubling).
 //
-//   - noconcat: flags string self-concatenation inside loops (`s += x`,
-//     `s = s + x`) — each iteration rebuilds the whole string (O(n^2));
-//     strings.Builder or strings.Join must be used instead.
-//   - preallocate: flags slice literals that are appended to later in the
-//     same function — a literal says the author knows the contents up front,
-//     so the slice must be sized with make(T, 0, N) instead of growing by
-//     doubling copies on every request path.
-//
-// Builder guidance. A strings.Builder means "I grow this string over the
-// loop" and is the correct replacement for `s += x`. Keep the builder OUTSIDE
-// the loop and call String() once at the end. Recreating the builder inside
-// the loop is still O(n^2): `var b strings.Builder` followed by
-// `s = b.String()` per iteration copies the accumulated prefix on every
-// round. If the accumulated value is never read mid-loop, collect parts into
-// a slice and strings.Join once — builder and join are equivalent, so pick
-// whichever reads better and never rebuild the whole string per iteration.
+// Builder guidance: a strings.Builder means "I grow this string over the loop" —
+// keep it OUTSIDE the loop and call String() once at the end. If the value is
+// never read mid-loop, collect parts into a slice and strings.Join once.
 package noconcat
 
 import (

@@ -9,13 +9,31 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestStatusLabel(t *testing.T) {
+	tests := []struct {
+		code int
+		want string
+	}{
+		{code: 200, want: "OK"},
+		{code: 404, want: "Not Found"},
+		{code: 502, want: "Bad Gateway"},
+		{code: 99, want: "unknown"},
+		{code: 600, want: "unknown"},
+		{code: 105, want: "unknown"}, // in-range code with no text: "unknown", never ""
+	}
+
+	for _, tt := range tests {
+		assert.Equal(t, tt.want, StatusLabel(tt.code), "code %d", tt.code)
+	}
+}
+
 func TestHandlerServesTunnelMetrics(t *testing.T) {
 	const role = "test"
 
 	RequestsTotal.WithLabelValues(role, http.MethodGet, "200").Inc()
-	BytesTransferred.WithLabelValues(role, dirOut).Add(42)
+	BytesTransferred.WithLabelValues(role, DirOut).Add(42)
 	ActiveStreams.WithLabelValues(role).Set(1)
-	WSUpgrades.WithLabelValues(role, resultAttempt).Inc()
+	WSUpgrades.WithLabelValues(role, ResultAttempt).Inc()
 	RequestDuration.WithLabelValues(role).Observe(0.5)
 
 	rec := httptest.NewRecorder()

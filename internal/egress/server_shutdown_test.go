@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -11,34 +12,49 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/YuriyVodyasov/llm-router/internal/mtls"
+	"github.com/YuriyVodyasov/llm-router/internal/transport"
 )
 
-// freeUDPPort grabs an ephemeral UDP port and releases it; a small race
-// window remains, acceptable for tests.
-func freeUDPPort(t *testing.T) string {
-	t.Helper()
-
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	require.NoError(t, err)
-
-	addr := pc.LocalAddr().String()
-	require.NoError(t, pc.Close())
-
-	return addr
+// addrSink collects the bound addresses the OnListening hook reports.
+type addrSink struct {
+	mu    sync.Mutex
+	addrs map[string]string
 }
 
-// freeTCPPort grabs an ephemeral TCP port and releases it; a small race
-// window remains, acceptable for tests.
-func freeTCPPort(t *testing.T) string {
+func (s *addrSink) hook(kind, addr string) {
+	s.mu.Lock()
+	s.addrs[kind] = addr
+	s.mu.Unlock()
+}
+
+func (s *addrSink) addr(kind string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.addrs[kind]
+}
+
+// waitMetricsAddr polls the sink until the metrics listener is bound; the
+// hook fires only after the bind, so a returned addr proves the listener is
+// up. On timeout it cancels the run and fails the test.
+func waitMetricsAddr(t *testing.T, sink *addrSink, cancel context.CancelFunc) string {
 	t.Helper()
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
+	deadline := time.Now().Add(3 * time.Second)
 
-	addr := ln.Addr().String()
-	require.NoError(t, ln.Close())
+	for time.Now().Before(deadline) {
+		if addr := sink.addr("metrics"); addr != "" {
+			return addr
+		}
 
-	return addr
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	cancel()
+
+	t.Fatal("metrics server did not come up in time")
+
+	return ""
 }
 
 func TestRunStopsOnContextCancel(t *testing.T) {
@@ -46,7 +62,7 @@ func TestRunStopsOnContextCancel(t *testing.T) {
 	require.NoError(t, err)
 
 	cfg := Config{
-		ListenAddr: freeUDPPort(t),
+		ListenAddr: "127.0.0.1:0",
 		OllamaURL:  "http://127.0.0.1:1",
 		CertFile:   paths.ServerCert,
 		KeyFile:    paths.ServerKey,
@@ -78,13 +94,16 @@ func TestRunReleasesMetricsPortOnCancel(t *testing.T) {
 	paths, err := mtls.GenerateDevCerts(t.TempDir())
 	require.NoError(t, err)
 
+	sink := &addrSink{addrs: map[string]string{}}
+
 	cfg := Config{
-		ListenAddr:  freeUDPPort(t),
-		MetricsAddr: freeTCPPort(t),
+		ListenAddr:  "127.0.0.1:0",
+		MetricsAddr: "127.0.0.1:0",
 		OllamaURL:   "http://127.0.0.1:1",
 		CertFile:    paths.ServerCert,
 		KeyFile:     paths.ServerKey,
 		CAFile:      paths.CA,
+		OnListening: sink.hook,
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -94,23 +113,12 @@ func TestRunReleasesMetricsPortOnCancel(t *testing.T) {
 		runErrs <- Run(ctx, cfg)
 	}()
 
+	metricsAddr := waitMetricsAddr(t, sink, cancel)
+
 	// Let the metrics server start, then stop.
-	var started bool
-
-	deadline := time.Now().Add(3 * time.Second)
-	for !started {
-		if time.Now().After(deadline) {
-			t.Fatal("metrics server did not come up in time")
-		}
-
-		conn, err := net.DialTimeout("tcp", cfg.MetricsAddr, 100*time.Millisecond)
-		if err == nil {
-			_ = conn.Close()
-			started = true
-		} else {
-			time.Sleep(5 * time.Millisecond)
-		}
-	}
+	conn, err := net.DialTimeout("tcp", metricsAddr, 100*time.Millisecond)
+	require.NoError(t, err)
+	_ = conn.Close()
 
 	cancel()
 
@@ -122,13 +130,22 @@ func TestRunReleasesMetricsPortOnCancel(t *testing.T) {
 	}
 
 	// The port is released: a second Run on the same MetricsAddr binds.
+	// The hook fires only after the bind, so waiting for it proves the
+	// rebind actually happened (a failed bind never fires the hook).
+	sink2 := &addrSink{addrs: map[string]string{}}
+
+	cfg2 := cfg
+	cfg2.MetricsAddr = metricsAddr
+	cfg2.OnListening = sink2.hook
+
 	ctx2, cancel2 := context.WithCancel(context.Background())
-	defer cancel2()
 
 	runErrs2 := make(chan error, 1)
 	go func() {
-		runErrs2 <- Run(ctx2, cfg)
+		runErrs2 <- Run(ctx2, cfg2)
 	}()
+
+	waitMetricsAddr(t, sink2, cancel2)
 
 	cancel2()
 
@@ -160,5 +177,5 @@ func TestStartUpstreamClientHasHeaderTimeout(t *testing.T) {
 	require.True(t, ok, "upstream client must use an owned Transport")
 
 	assert.Zero(t, srv.upstream.Timeout)
-	assert.Equal(t, upstreamHeaderTimeout, tr.ResponseHeaderTimeout)
+	assert.Equal(t, transport.UpstreamHeaderTimeout, tr.ResponseHeaderTimeout)
 }

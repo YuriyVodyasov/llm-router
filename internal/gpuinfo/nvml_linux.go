@@ -8,8 +8,7 @@ package gpuinfo
 // #include <stdint.h>
 //
 // // Minimal NVML surface (subset of nvtop's extract_gpuinfo_nvidia.c),
-// // resolved lazily via dlopen so the binary builds without the CUDA SDK;
-// // libnvidia-ml.so.1 must be present at runtime.
+// // resolved lazily via dlopen; libnvidia-ml.so.1 must be present at runtime.
 // typedef struct { unsigned int gpu, memory; } nvmlUtilization_t;
 // typedef struct { uint64_t total, free, used; } nvmlMemory_v1_t;
 // typedef struct {                       // nvmlPciInfo_t
@@ -76,20 +75,29 @@ import (
 	"log/slog"
 	"sync"
 	"unsafe"
+
+	"github.com/YuriyVodyasov/llm-router/internal/units"
 )
 
 const nvmlNameBufSize = 128
 
+// errNVMLCount is returned when NVML cannot enumerate the device count; it is
+// the one discovery failure NVML surfaces to its caller.
 var errNVMLCount = errors.New("nvml: enumerate device count failed")
 
 var (
-	nvmlOnce  sync.Once
+	// lazy dlopen state, initialized once per process
+	nvmlOnce sync.Once
+	// see nvmlOnce
 	nvmlReady bool
 )
 
-// nvidiaDevices lists GPUs known to NVML; an error means discovery itself
-// failed (library absent or count unusable), per-device handle failures are
-// skipped, and a missing library is logged once.
+// nvidiaDevices lists every GPU known to NVML. It returns an error only when
+// discovery fails: the driver library is absent or the NVML device count call
+// cannot be made. Per-device handle failures are skipped, not errors, so one
+// unreadable card does not poison the whole node's GPU reading. A missing
+// library is a discovery failure for the node and is reported as such (logged
+// once).
 func nvidiaDevices() ([]Device, error) {
 	nvmlOnce.Do(func() {
 		nvmlReady = C.nvml_try_load() == 0
@@ -152,7 +160,7 @@ func nvmlName(handle unsafe.Pointer) string {
 	return C.GoString(&name[0])
 }
 
-// nvmlPciID shortens the NVML busId to lspci form.
+// nvmlPciID shortens the NVML busId ("00000000:01:00.0") to lspci form.
 func nvmlPciID(handle unsafe.Pointer) string {
 	var pci C.nvmlPciInfo_t
 	if C.nvml_pci(handle, &pci) != 0 {
@@ -169,13 +177,12 @@ func nvmlPciID(handle unsafe.Pointer) string {
 	return busID
 }
 
+// nvmlMemMB reads the memory struct once and returns total and used in MiB.
 func nvmlMemMB(handle unsafe.Pointer) (uint64, uint64) {
 	var mem C.nvmlMemory_v1_t
 	if C.nvml_mem(handle, &mem) != 0 {
 		return 0, 0
 	}
 
-	const bytesPerMB = 1024 * 1024
-
-	return uint64(mem.total) / bytesPerMB, uint64(mem.used) / bytesPerMB
+	return uint64(mem.total) / units.BytesPerMB, uint64(mem.used) / units.BytesPerMB
 }

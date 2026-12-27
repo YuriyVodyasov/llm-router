@@ -3,6 +3,7 @@ package ingress
 import (
 	"context"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -11,18 +12,46 @@ import (
 	"github.com/YuriyVodyasov/llm-router/internal/mtls"
 )
 
-// freePort grabs an ephemeral TCP port and releases it; a small race window
-// remains, acceptable for tests.
-func freeTCPPort(t *testing.T) string {
+// addrSink collects the bound addresses the OnListening hook reports.
+type addrSink struct {
+	mu    sync.Mutex
+	addrs map[string]string
+}
+
+func (s *addrSink) hook(kind, addr string) {
+	s.mu.Lock()
+	s.addrs[kind] = addr
+	s.mu.Unlock()
+}
+
+func (s *addrSink) addr(kind string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.addrs[kind]
+}
+
+// waitMetricsAddr polls the sink until the metrics listener is bound; the
+// hook fires only after the bind, so a returned addr proves the listener is
+// up. On timeout it cancels the run and fails the test.
+func waitMetricsAddr(t *testing.T, sink *addrSink, cancel context.CancelFunc) string {
 	t.Helper()
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
+	deadline := time.Now().Add(3 * time.Second)
 
-	addr := ln.Addr().String()
-	require.NoError(t, ln.Close())
+	for time.Now().Before(deadline) {
+		if addr := sink.addr("metrics"); addr != "" {
+			return addr
+		}
 
-	return addr
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	cancel()
+
+	t.Fatal("metrics server did not come up in time")
+
+	return ""
 }
 
 func TestRunStopsOnContextCancel(t *testing.T) {
@@ -30,7 +59,7 @@ func TestRunStopsOnContextCancel(t *testing.T) {
 	require.NoError(t, err)
 
 	cfg := Config{
-		HTTPListen: freeTCPPort(t),
+		HTTPListen: "127.0.0.1:0",
 		EgressAddr: "127.0.0.1:1", // legacy mode: nothing dials during the test
 		CertFile:   paths.ClientCert,
 		KeyFile:    paths.ClientKey,
@@ -63,54 +92,67 @@ func TestRunReleasesMetricsPortOnCancel(t *testing.T) {
 	paths, err := mtls.GenerateDevCerts(t.TempDir())
 	require.NoError(t, err)
 
-	base := func() Config {
-		return Config{
-			HTTPListen:  freeTCPPort(t),
-			MetricsAddr: freeTCPPort(t),
-			EgressAddr:  "127.0.0.1:1", // legacy mode: nothing dials during the test
-			CertFile:    paths.ClientCert,
-			KeyFile:     paths.ClientKey,
-			CAFile:      paths.CA,
-			ServerName:  "egress",
-		}
+	sink := &addrSink{addrs: map[string]string{}}
+
+	cfg := Config{
+		HTTPListen:  "127.0.0.1:0",
+		MetricsAddr: "127.0.0.1:0",
+		EgressAddr:  "127.0.0.1:1", // legacy mode: nothing dials during the test
+		CertFile:    paths.ClientCert,
+		KeyFile:     paths.ClientKey,
+		CAFile:      paths.CA,
+		ServerName:  "egress",
+		OnListening: sink.hook,
 	}
 
-	for range 2 {
-		cfg := base()
+	ctx, cancel := context.WithCancel(context.Background())
 
-		ctx, cancel := context.WithCancel(context.Background())
+	runErrs := make(chan error, 1)
+	go func() {
+		runErrs <- Run(ctx, cfg)
+	}()
 
-		runErrs := make(chan error, 1)
-		go func() {
-			runErrs <- Run(ctx, cfg)
-		}()
+	metricsAddr := waitMetricsAddr(t, sink, cancel)
 
-		// Wait until the metrics server is up so the rebind below is meaningful.
-		deadline := time.Now().Add(3 * time.Second)
-		for {
-			if time.Now().After(deadline) {
-				cancel()
+	// Wait until the metrics server is actually answering, so the rebind
+	// below is meaningful.
+	conn, err := net.DialTimeout("tcp", metricsAddr, 100*time.Millisecond)
+	require.NoError(t, err)
+	_ = conn.Close()
 
-				t.Fatal("metrics server did not come up in time")
-			}
+	cancel()
 
-			conn, err := net.DialTimeout("tcp", cfg.MetricsAddr, 100*time.Millisecond)
-			if err == nil {
-				_ = conn.Close()
+	select {
+	case err := <-runErrs:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not return after context cancel")
+	}
 
-				break
-			}
+	// The port is released: a second Run on the very same MetricsAddr binds.
+	// The hook fires only after the bind, so waiting for it proves the
+	// rebind actually happened (a failed bind never fires the hook).
+	sink2 := &addrSink{addrs: map[string]string{}}
 
-			time.Sleep(5 * time.Millisecond)
-		}
+	cfg2 := cfg
+	cfg2.MetricsAddr = metricsAddr
+	cfg2.OnListening = sink2.hook
 
-		cancel()
+	ctx2, cancel2 := context.WithCancel(context.Background())
 
-		select {
-		case err := <-runErrs:
-			require.NoError(t, err)
-		case <-time.After(10 * time.Second):
-			t.Fatal("Run did not return after context cancel")
-		}
+	runErrs2 := make(chan error, 1)
+	go func() {
+		runErrs2 <- Run(ctx2, cfg2)
+	}()
+
+	waitMetricsAddr(t, sink2, cancel2)
+
+	cancel2()
+
+	select {
+	case err := <-runErrs2:
+		require.NoError(t, err, "second Run on the same metrics address failed")
+	case <-time.After(10 * time.Second):
+		t.Fatal("second Run did not return after context cancel")
 	}
 }

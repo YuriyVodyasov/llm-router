@@ -25,7 +25,7 @@ func New() *Closer {
 	return &Closer{
 		mu:   sync.Mutex{},
 		once: sync.Once{},
-		fns:  nil,
+		fns:  nil, // steps are registered opaquely; nil grows by appends like an uncapped make
 	}
 }
 
@@ -55,6 +55,9 @@ func (c *Closer) CloseALL(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// runOne executes a single close function under its own timeout budget so the
+// cancel of one step cannot leak into the next (and no defer piles up in the
+// caller's loop).
 func (c *Closer) runOne(ctx context.Context, fn closeFn) error {
 	cctx, cancel := context.WithTimeout(ctx, fn.timeout)
 	defer cancel()

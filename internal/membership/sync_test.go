@@ -3,6 +3,7 @@ package membership
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -120,14 +121,14 @@ func TestSyncWithExchangesStatesOverQUIC(t *testing.T) {
 		clientObserved []tunnelfb.NodeStateInfo
 	)
 
-	serverSyncer.OnPeerState = func(id, _ string, state tunnelfb.NodeStateInfo) {
+	serverSyncer.OnPeerState = func(_ context.Context, id, _ string, state tunnelfb.NodeStateInfo) {
 		assert.Equal(t, "client-node", id)
 		mu.Lock()
 		serverObserved = append(serverObserved, state)
 		mu.Unlock()
 	}
 
-	clientSyncer.OnPeerState = func(id, _ string, state tunnelfb.NodeStateInfo) {
+	clientSyncer.OnPeerState = func(_ context.Context, id, _ string, state tunnelfb.NodeStateInfo) {
 		assert.Equal(t, "server-node", id)
 		mu.Lock()
 		clientObserved = append(clientObserved, state)
@@ -210,7 +211,7 @@ func TestSyncWithDetectsSelfCollision(t *testing.T) {
 
 	var detail string
 
-	syncer.OnSelfCollision = func(d string) { detail = d }
+	syncer.OnSelfCollision = func(_ context.Context, d string) { detail = d }
 
 	ctx := t.Context()
 
@@ -241,7 +242,7 @@ func TestHandleIncomingSuppressesSelfEcho(t *testing.T) {
 
 	fired := false
 
-	syncer.OnSelfCollision = func(string) { fired = true }
+	syncer.OnSelfCollision = func(_ context.Context, _ string) { fired = true }
 
 	ctx := t.Context()
 
@@ -332,4 +333,183 @@ func TestSyncWithUnblocksOnContextCancel(t *testing.T) {
 	}
 
 	assert.Empty(t, syncer.table.Alive(time.Now()), "a failed sync must not record the peer")
+}
+
+// TestSyncWithDoesNotDropSharedConnOnControlError proves a control-plane
+// failure (here: reply read canceled by timeout) must not drop the shared
+// QUIC connection, because data-plane streams may be multiplexed on it (P0-B).
+// It also proves the same connection remains usable for another stream after
+// the control timeout — the data-plane survival property.
+func TestSyncWithDoesNotDropSharedConnOnControlError(t *testing.T) {
+	paths, genErr := mtls.GenerateDevCerts(t.TempDir())
+	require.NoError(t, genErr)
+
+	serverTLS, err := mtls.LoadMTLSConfig("server", paths.ServerCert, paths.ServerKey, paths.CA, "")
+	require.NoError(t, err)
+
+	listener, err := quicx.ListenQUIC("127.0.0.1:0", serverTLS, quicx.QuicConfig(false, false))
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = listener.Close() })
+
+	received := make(chan struct{})
+	release := make(chan struct{})
+	echoDone := make(chan struct{})
+
+	go func() {
+		conn, acceptErr := listener.Accept(t.Context())
+		if acceptErr != nil {
+			return
+		}
+		defer func() { _ = conn.CloseWithError(0, "done") }()
+
+		// First stream: control sync — consume frame, never answer, keep conn alive.
+		stream, streamErr := conn.AcceptStream(t.Context())
+		if streamErr != nil {
+			return
+		}
+		_, frameErr := framing.ReadFrame(stream)
+		if frameErr != nil {
+			return
+		}
+		close(received)
+		<-release
+
+		// Second stream: proves the conn survived the control timeout (data-plane use).
+		stream2, err2 := conn.AcceptStream(t.Context())
+		if err2 != nil {
+			return
+		}
+		frame2, err2 := framing.ReadFrame(stream2)
+		if err2 != nil {
+			return
+		}
+		_ = framing.WriteFrame(stream2, frame2)
+		close(echoDone)
+	}()
+
+	clientTLS, err := mtls.LoadMTLSConfig("client", paths.ClientCert, paths.ClientKey, paths.CA, "egress")
+	require.NoError(t, err)
+
+	cache := quicx.NewConnCache(clientTLS, false)
+
+	var drops atomic.Int32
+	cache.OnDrop = func() { drops.Add(1) }
+
+	table := New(Config{SelfID: "lonely"})
+	syncer := NewSyncer(table, cache, func() tunnelfb.NodeStateInfo {
+		return tunnelfb.NodeStateInfo{ID: "lonely", Hostname: "nowhere", Version: "test", Generation: 1}
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- syncer.SyncWith(ctx, listener.Addr().String()) }()
+
+	select {
+	case <-received:
+	case <-time.After(3 * time.Second):
+		t.Fatal("peer never consumed the client frame")
+	}
+
+	cancel()
+
+	select {
+	case syncErr := <-done:
+		require.Error(t, syncErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("SyncWith did not unblock on context cancel")
+	}
+
+	close(release)
+
+	assert.EqualValues(t, 0, drops.Load(), "control-plane error must not drop shared conn (P0-B)")
+	assert.Equal(t, 1, cache.Len(), "shared conn must remain cached for data-plane reuse")
+
+	// The critical property: another stream on the same cached connection still works.
+	conn, err := cache.Get(t.Context(), listener.Addr().String())
+	require.NoError(t, err)
+
+	stream, err := conn.OpenStreamSync(t.Context())
+	require.NoError(t, err)
+	defer func() { _ = stream.Close() }()
+
+	msg := []byte("ping-after-control-timeout")
+	require.NoError(t, framing.WriteFrame(stream, msg))
+
+	select {
+	case <-echoDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("data-plane stream did not complete on shared conn after control timeout")
+	}
+}
+
+// TestSyncWithBuildsStateOncePerExchange pins the P2-T fix: one exchange
+// builds the announcement snapshot exactly once (the reply frame and the
+// twin-detection check share it), not once per consumer. The twin path is
+// the case that used to build twice.
+func TestSyncWithBuildsStateOncePerExchange(t *testing.T) {
+	paths, genErr := mtls.GenerateDevCerts(t.TempDir())
+	require.NoError(t, genErr)
+
+	// The "peer" claims our identity under someone else's hostname (a twin),
+	// so the collision path fires — the case that used to build state twice.
+	twinTable := New(Config{SelfID: "twin"})
+	twinSyncer := NewSyncer(twinTable, quicx.NewConnCache(nil, false), func() tunnelfb.NodeStateInfo {
+		return tunnelfb.NodeStateInfo{ID: "client-node", Hostname: "twin-box", Generation: 9}
+	})
+
+	addr := startSyncServer(t, twinSyncer, paths)
+
+	clientTLS, err := mtls.LoadMTLSConfig("client", paths.ClientCert, paths.ClientKey, paths.CA, "egress")
+	require.NoError(t, err)
+
+	var builds atomic.Int32
+
+	table := New(Config{SelfID: "client-node"})
+	syncer := NewSyncer(table, quicx.NewConnCache(clientTLS, false), func() tunnelfb.NodeStateInfo {
+		builds.Add(1)
+
+		return tunnelfb.NodeStateInfo{ID: "client-node", Hostname: "real-host"}
+	})
+
+	syncer.OnSelfCollision = func(_ context.Context, _ string) {}
+
+	require.NoError(t, syncer.SyncWith(t.Context(), addr))
+	assert.Equal(t, int32(1), builds.Load(), "state must be built exactly once per exchange")
+}
+
+// TestHandleIncomingBuildsStateOncePerExchange pins the same fix on the
+// inbound path: the reply frame and the twin-detection check share one
+// snapshot. The client claims the server's identity, so the server's
+// collision path fires — the case that used to build state twice.
+func TestHandleIncomingBuildsStateOncePerExchange(t *testing.T) {
+	paths, genErr := mtls.GenerateDevCerts(t.TempDir())
+	require.NoError(t, genErr)
+
+	var builds atomic.Int32
+
+	serverTable := New(Config{SelfID: "server-node"})
+	serverSyncer := NewSyncer(serverTable, quicx.NewConnCache(nil, false), func() tunnelfb.NodeStateInfo {
+		builds.Add(1)
+
+		return tunnelfb.NodeStateInfo{ID: "server-node", Hostname: "gpu-box"}
+	})
+	serverSyncer.OnSelfCollision = func(_ context.Context, _ string) {}
+
+	addr := startSyncServer(t, serverSyncer, paths)
+
+	clientTLS, err := mtls.LoadMTLSConfig("client", paths.ClientCert, paths.ClientKey, paths.CA, "egress")
+	require.NoError(t, err)
+
+	// The client claims the server's id under a different hostname: a twin
+	// of the server, so the server's collision path fires.
+	clientTable := New(Config{SelfID: "server-node"})
+	clientSyncer := NewSyncer(clientTable, quicx.NewConnCache(clientTLS, false), func() tunnelfb.NodeStateInfo {
+		return tunnelfb.NodeStateInfo{ID: "server-node", Hostname: "twin-box"}
+	})
+
+	require.NoError(t, clientSyncer.SyncWith(t.Context(), addr))
+
+	require.Eventually(t, func() bool { return builds.Load() == 1 },
+		2*time.Second, 5*time.Millisecond, "server must build state exactly once per inbound exchange")
 }

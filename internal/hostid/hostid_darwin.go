@@ -8,7 +8,8 @@ import (
 	"strings"
 )
 
-// platformMachineID reads IOPlatformUUID via ioreg (pure exec, cgo-free).
+// platformMachineID extracts the IOPlatformUUID via ioreg — pure exec, no
+// cgo, consistent with the cgo-free default build policy.
 func platformMachineID() string {
 	out, err := exec.CommandContext(context.Background(), "ioreg", "-rd1", "-c", "IOPlatformExpertDevice").Output()
 	if err != nil {

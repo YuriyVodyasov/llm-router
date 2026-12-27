@@ -15,6 +15,7 @@ import (
 
 	"github.com/YuriyVodyasov/llm-router/internal/membership"
 	"github.com/YuriyVodyasov/llm-router/internal/mtls"
+	"github.com/YuriyVodyasov/llm-router/internal/transport"
 )
 
 // TestHandleHTTPRejectsDeclaredOversizedBody: a request whose declared
@@ -215,5 +216,5 @@ func TestNewServerClientHasHeaderTimeout(t *testing.T) {
 	require.True(t, ok, "client must use an owned Transport")
 
 	assert.Zero(t, srv.client.Timeout)
-	require.Equal(t, upstreamHeaderTimeout, tr.ResponseHeaderTimeout)
+	require.Equal(t, transport.UpstreamHeaderTimeout, tr.ResponseHeaderTimeout)
 }

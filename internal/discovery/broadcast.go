@@ -16,10 +16,13 @@ const (
 	udpReadBufferSize = 1500 // plenty for the tiny JSON announcement
 	dialTimeout       = time.Second
 
-	// broadcastCacheTTL caps how long resolved broadcast targets stay cached (interfaces rarely change).
+	// broadcastCacheTTL caps how long resolved broadcast targets stay cached;
+	// interfaces rarely change, so re-walking them on every 2s tick is waste.
 	broadcastCacheTTL = 30 * time.Second
 )
 
+// errNotUDPConn guards against a ListenPacket implementation that returns a
+// non-UDP packet connection despite the "udp" network name.
 var errNotUDPConn = errors.New("udp dial: not a UDPConn")
 
 type udpListener struct {
@@ -42,6 +45,8 @@ func (l *udpListener) close() {
 	}
 }
 
+// serve reads announcements until ctx is done. Malformed or foreign packets
+// on the shared segment are dropped silently.
 func (l *udpListener) serve(ctx context.Context, selfID string, onAnnouncement func(Announcement)) {
 	buf := make([]byte, udpReadBufferSize)
 
@@ -72,12 +77,17 @@ func (l *udpListener) serve(ctx context.Context, selfID string, onAnnouncement f
 	}
 }
 
+// broadcaster reuses a single UDP socket and caches resolved broadcast
+// targets, so repeated announce ticks skip re-walking interfaces and
+// re-resolving addresses (and avoid opening a new socket each time).
 type broadcaster struct {
 	conn    *net.UDPConn
 	targets []*net.UDPAddr
 	cached  time.Time
 }
 
+// newBroadcaster opens the outgoing socket with SO_BROADCAST set once; it is
+// reused for every announce tick.
 func newBroadcaster(ctx context.Context) (*broadcaster, error) {
 	listenCfg := net.ListenConfig{}
 	listenCfg.Control = func(_, _ string, rawConn syscall.RawConn) error {
@@ -103,6 +113,8 @@ func (b *broadcaster) close() {
 	_ = b.conn.Close()
 }
 
+// sendAll floods one announcement to every broadcast address of the host,
+// falling back to the limited broadcast address when none is found.
 func (b *broadcaster) sendAll(cfg Config, announcement Announcement) {
 	payload, err := json.Marshal(announcement)
 	if err != nil {
@@ -119,6 +131,8 @@ func (b *broadcaster) sendAll(cfg Config, announcement Announcement) {
 	}
 }
 
+// targetsFor returns the cached, pre-resolved broadcast targets, refreshing
+// the cache when it is older than broadcastCacheTTL.
 func (b *broadcaster) targetsFor(port int) []*net.UDPAddr {
 	if b.targets != nil && time.Since(b.cached) < broadcastCacheTTL {
 		return b.targets
@@ -146,6 +160,8 @@ func (b *broadcaster) targetsFor(port int) []*net.UDPAddr {
 	return targets
 }
 
+// broadcastAddrs returns the IPv4 broadcast addresses of up interfaces with
+// the given port appended. Loopback is excluded; tests use direct unicast.
 func broadcastAddrs(port int) []string {
 	interfaces, err := net.Interfaces()
 	if err != nil {
@@ -184,6 +200,7 @@ func broadcastAddrs(port int) []string {
 	return addrs
 }
 
+// broadcastOf computes x.x.x.255-style address for the given CIDR.
 func broadcastOf(ipNet *net.IPNet) net.IP {
 	ip := ipNet.IP.To4()
 	if ip == nil || len(ipNet.Mask) != 4 {

@@ -297,3 +297,46 @@ func TestParseNodeStateRejectsOtherPayloads(t *testing.T) {
 	_, ok = ParseNodeState(httpFrame)
 	assert.False(t, ok, "HttpResponse payload must not parse as NodeState")
 }
+
+// TestFramesCarryTunnelIdentifier locks in the self-describing wire: every
+// Message frame is finished with the "TUNL" file identifier (file_identifier in
+// schema/tunnel.fbs) so a frame can be recognized as a tunnel Message. Readers
+// use GetRootAsMessage, which ignores the trailing magic, so an old node and a
+// new node parse each other (docs/architecture.md, ADR-004).
+func TestFramesCarryTunnelIdentifier(t *testing.T) {
+	require.Equal(t, "TUNL", tunnel.MessageIdentifier, "identifier must match the schema")
+
+	req := httptest.NewRequest(http.MethodGet, "/api/tags", http.NoBody)
+
+	tests := []struct {
+		name  string
+		frame []byte
+	}{
+		{name: "HTTPRequest", frame: BuildHTTPRequest(1, req, false)},
+		{name: "HttpResponse", frame: BuildHTTPResponse(2, 200, http.Header{}, nil, true, false, LoadInfo{})},
+		{name: "StreamChunk", frame: BuildStreamChunk(3, []byte("x"), true, 0, LoadInfo{})},
+		{name: "NodeState", frame: BuildNodeState(NodeStateInfo{ID: "n", Generation: 1})},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Truef(t, tunnel.MessageBufferHasIdentifier(tt.frame), "%s frame must carry the TUNL identifier", tt.name)
+		})
+	}
+}
+
+func TestWireConstantsMatchSchema(t *testing.T) {
+	// schema/tunnel.fbs documents StreamChunk.direction as
+	// "0 = client->server, 1 = server->client"; the constants must stay in
+	// lockstep with that comment (the schema is the source of truth).
+	assert.Equal(t, DirectionClientToServer, byte(0), "schema: 0 = client->server")
+	assert.Equal(t, DirectionServerToClient, byte(1), "schema: 1 = server->client")
+
+	// RFC 9000 §20.2: application stream errors live in the 0x100..0x3fff range.
+	assert.Equal(t, uint16(0x100), uint16(ErrBodyTooLarge))
+	assert.Equal(t, uint16(0x101), uint16(ErrWSBridgeClosed))
+	assert.Greater(t, ErrWSBridgeClosed, ErrBodyTooLarge, "WS abort must differ from body-too-large")
+
+	// ChunkSize is the wire-visible StreamChunk data bound.
+	assert.Equal(t, 32*1024, ChunkSize)
+}

@@ -190,3 +190,20 @@ func TestStoreIntegratesWithCloser(t *testing.T) {
 	_, _, err = st.GetSetting(context.Background(), "any.key")
 	require.Error(t, err, "store must be unusable after CloseALL")
 }
+
+func TestStoreCloseWithCancelledContextStillCloses(t *testing.T) {
+	dir := t.TempDir()
+
+	ctx := context.Background()
+
+	st, err := Open(ctx, filepath.Join(dir, "node.db"))
+	require.NoError(t, err)
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	// A canceled context must not turn the close into an error: the WAL
+	// checkpoint is best-effort and is skipped, but the close itself must
+	// succeed.
+	require.NoError(t, st.Close(canceled))
+}

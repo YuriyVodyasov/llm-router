@@ -27,29 +27,29 @@ func TestMergeRemoteSettingLWW(t *testing.T) {
 		wantValue   string // expected stored value after the merge
 	}{
 		{
-			name:        "higher version wins even with older timestamp",
-			local:       Setting{Key: "k", Value: "local", Version: 2, Writer: "a", UpdatedAt: newerTS},
-			remote:      Setting{Key: "k", Value: "remote", Version: 3, Writer: "b", UpdatedAt: ts},
+			name:        "later stamp wins even with a much lower version",
+			local:       Setting{Key: "k", Value: "local", Version: 100, Writer: "a", UpdatedAt: ts},
+			remote:      Setting{Key: "k", Value: "remote", Version: 1, Writer: "b", UpdatedAt: newerTS},
 			wantChanged: true,
 			wantValue:   "remote",
 		},
 		{
-			name:        "lower version loses even with newer timestamp",
-			local:       Setting{Key: "k", Value: "local", Version: 5, Writer: "a", UpdatedAt: ts},
-			remote:      Setting{Key: "k", Value: "remote", Version: 4, Writer: "z", UpdatedAt: newerTS},
+			name:        "older stamp loses even with a much higher version",
+			local:       Setting{Key: "k", Value: "local", Version: 1, Writer: "a", UpdatedAt: newerTS},
+			remote:      Setting{Key: "k", Value: "remote", Version: 100, Writer: "z", UpdatedAt: ts},
 			wantChanged: false,
 			wantValue:   "local",
 		},
 		{
-			name:        "version tie breaks by newer timestamp",
-			local:       Setting{Key: "k", Value: "local", Version: 3, Writer: "a", UpdatedAt: ts},
-			remote:      Setting{Key: "k", Value: "remote", Version: 3, Writer: "a", UpdatedAt: newerTS},
+			name:        "stamp tie breaks by higher version",
+			local:       Setting{Key: "k", Value: "local", Version: 2, Writer: "a", UpdatedAt: ts},
+			remote:      Setting{Key: "k", Value: "remote", Version: 3, Writer: "a", UpdatedAt: ts},
 			wantChanged: true,
 			wantValue:   "remote",
 		},
 		{
-			name:        "older timestamp on version tie loses",
-			local:       Setting{Key: "k", Value: "local", Version: 3, Writer: "a", UpdatedAt: newerTS},
+			name:        "lower version on a stamp tie loses",
+			local:       Setting{Key: "k", Value: "local", Version: 4, Writer: "a", UpdatedAt: ts},
 			remote:      Setting{Key: "k", Value: "remote", Version: 3, Writer: "z", UpdatedAt: ts},
 			wantChanged: false,
 			wantValue:   "local",
@@ -60,6 +60,20 @@ func TestMergeRemoteSettingLWW(t *testing.T) {
 			remote:      Setting{Key: "k", Value: "remote", Version: 3, Writer: "node-b", UpdatedAt: ts},
 			wantChanged: true,
 			wantValue:   "remote",
+		},
+		{
+			name:        "full tie with different values breaks by greater value",
+			local:       Setting{Key: "k", Value: "alpha", Version: 3, Writer: "node-a", UpdatedAt: ts},
+			remote:      Setting{Key: "k", Value: "beta", Version: 3, Writer: "node-a", UpdatedAt: ts},
+			wantChanged: true,
+			wantValue:   "beta",
+		},
+		{
+			name:        "full tie with smaller value loses",
+			local:       Setting{Key: "k", Value: "beta", Version: 3, Writer: "node-a", UpdatedAt: ts},
+			remote:      Setting{Key: "k", Value: "alpha", Version: 3, Writer: "node-a", UpdatedAt: ts},
+			wantChanged: false,
+			wantValue:   "beta",
 		},
 		{
 			name:        "identical rows converge without change",
@@ -95,6 +109,64 @@ func TestMergeRemoteSettingLWW(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestMergeRemoteSettingConvergesOnExactMetadataTie is the P1-C regression:
+// two replicas holding identical (Version, UpdatedAt, Writer) but different
+// values used to reject each other's merge forever, because no metadata key
+// could ever change. The value tiebreak makes the order total, so both sides
+// pick the same row and the cluster converges instead of diverging forever.
+func TestMergeRemoteSettingConvergesOnExactMetadataTie(t *testing.T) {
+	ctx := context.Background()
+	ts := time.Unix(0, 1700000000000000000)
+
+	metadata := Setting{Key: "user_occupied", Version: 3, Writer: "node-a", UpdatedAt: ts}
+
+	left := openTestStore(t)
+	right := openTestStore(t)
+
+	leftRow := metadata
+	leftRow.Value = "alpha"
+
+	rightRow := metadata
+	rightRow.Value = "beta"
+
+	_, err := left.MergeRemoteSetting(ctx, leftRow)
+	require.NoError(t, err)
+
+	_, err = right.MergeRemoteSetting(ctx, rightRow)
+	require.NoError(t, err)
+
+	// Exchange state in both directions, like one sync tick.
+	leftChanged, err := left.MergeRemoteSetting(ctx, rightRow)
+	require.NoError(t, err)
+
+	rightChanged, err := right.MergeRemoteSetting(ctx, leftRow)
+	require.NoError(t, err)
+
+	assert.True(t, leftChanged, "the greater value must win on the left replica")
+	assert.False(t, rightChanged, "the losing side must keep its row and report no change")
+
+	leftGot, found, err := left.GetSetting(ctx, metadata.Key)
+	require.NoError(t, err)
+	require.True(t, found)
+
+	rightGot, found, err := right.GetSetting(ctx, metadata.Key)
+	require.NoError(t, err)
+	require.True(t, found)
+
+	assert.Equal(t, leftGot, rightGot, "both replicas must converge on identical content and metadata")
+	assert.Equal(t, "beta", leftGot.Value, "the lexicographically greater value wins")
+
+	// A second round is a no-op on both sides: the tiebreak is stable, so
+	// convergence does not ping-pong.
+	leftChanged, err = left.MergeRemoteSetting(ctx, rightGot)
+	require.NoError(t, err)
+	assert.False(t, leftChanged)
+
+	rightChanged, err = right.MergeRemoteSetting(ctx, leftGot)
+	require.NoError(t, err)
+	assert.False(t, rightChanged)
 }
 
 func TestMergeRemoteSettingAbsentKeyApplies(t *testing.T) {
@@ -156,9 +228,10 @@ INSERT INTO settings (key, value, version, updated_at) VALUES ('user_occupied', 
 	assert.Equal(t, uint64(4), got.Version)
 	assert.Empty(t, got.Writer, "legacy rows default to an empty writer")
 
-	// The migrated table accepts new-style merges.
+	// The migrated table accepts new-style merges: a later stamp wins.
 	changed, err := st.MergeRemoteSetting(ctx,
-		Setting{Key: "user_occupied", Value: "false", Version: 9, Writer: "node-b", UpdatedAt: time.Unix(1, 0)})
+		Setting{Key: "user_occupied", Value: "false", Version: 9, Writer: "node-b",
+			UpdatedAt: time.Unix(0, 1700000000000000001)})
 	require.NoError(t, err)
 	assert.True(t, changed)
 }
@@ -237,4 +310,46 @@ func TestPutSettingConcurrentVersionsAtomic(t *testing.T) {
 	for i, v := range versions {
 		assert.Equal(t, uint64(i+1), v, "versions must be distinct and contiguous 1..N (no lost update)")
 	}
+}
+
+// TestMergeRemoteSettingsReturnsZeroOnError: the changed count is only
+// meaningful on success — a rollback discards every row the loop wrote, so an
+// error must report 0, never the partial count.
+func TestMergeRemoteSettingsReturnsZeroOnError(t *testing.T) {
+	st := openTestStore(t)
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	changed, err := st.MergeRemoteSettings(canceled, []Setting{
+		{Key: "k1", Value: "v1", Version: 1, Writer: "node-b", UpdatedAt: time.Unix(0, 1)},
+		{Key: "k2", Value: "v2", Version: 1, Writer: "node-b", UpdatedAt: time.Unix(0, 2)},
+	})
+	require.Error(t, err)
+	assert.Equal(t, 0, changed, "a rolled-back merge must report 0 changes, not the partial count")
+}
+
+// TestMergeRemoteSettingEmptyKeySkipped is the P2-N regression: the single
+// path must skip a setting with an empty key exactly like the batch path —
+// before the fix, MergeRemoteSetting inserted a row with no key, findable by
+// nothing and deletable by nothing.
+func TestMergeRemoteSettingEmptyKeySkipped(t *testing.T) {
+	st := openTestStore(t)
+
+	ctx := context.Background()
+
+	remote := Setting{Key: "", Value: "v", Version: 1, Writer: "node-b", UpdatedAt: time.Unix(0, 1)}
+
+	changed, err := st.MergeRemoteSetting(ctx, remote)
+	require.NoError(t, err)
+	assert.False(t, changed, "an empty-key merge must not report a change")
+
+	_, found, err := st.GetSetting(ctx, "")
+	require.NoError(t, err)
+	assert.False(t, found, "an empty-key row must never be inserted")
+
+	// The batch path on the same data must agree.
+	changedBatch, err := st.MergeRemoteSettings(ctx, []Setting{remote})
+	require.NoError(t, err)
+	assert.Equal(t, 0, changedBatch, "the batch path must skip the same input silently")
 }

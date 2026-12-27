@@ -12,32 +12,16 @@ import (
 	"strings"
 )
 
-// ollamaChatCompletionPath is the OpenAI endpoint every Ollama request maps to.
+// ollamaChatCompletionPath is the OpenAI-compatible endpoint every Ollama
+// /api/generate and /api/chat request maps to.
 const ollamaChatCompletionPath = "/v1/chat/completions"
 
 // errNoProviderModel is returned when a request model has no provider mapping.
 var errNoProviderModel = errors.New("gateway: no provider model mapped")
 
-// ollamaMsg is one Ollama chat message.
-type ollamaMsg struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
-}
-
-// openAIMsg is one OpenAI chat message; structurally identical to ollamaMsg.
-type openAIMsg struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
-}
-
-// openAIRequest is the OpenAI /v1/chat/completions request body.
-type openAIRequest struct {
-	Model    string      `json:"model"`
-	Messages []openAIMsg `json:"messages"`
-	Stream   bool        `json:"stream"`
-}
-
-// ollamaRequest mirrors the Ollama request subset we consume.
+// ollamaRequest mirrors the subset of /api/generate and /api/chat we consume in
+// v1: model, prompt/messages, stream flag. Options (num_ctx/temperature) are
+// intentionally not translated yet (deferred; TODO GW-6).
 type ollamaRequest struct {
 	Model    string      `json:"model"`
 	Prompt   string      `json:"prompt"`
@@ -46,13 +30,34 @@ type ollamaRequest struct {
 	Stream   *bool       `json:"stream"`
 }
 
-// openAIChoice is one response choice.
+// ollamaMsg is one Ollama message (and the content of a chat response).
+type ollamaMsg struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+// openAIMsg is one OpenAI message.
+type openAIMsg struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+// openAIRequest is the OpenAI /v1/chat/completions body we build.
+type openAIRequest struct {
+	Model    string      `json:"model"`
+	Messages []openAIMsg `json:"messages"`
+	Stream   bool        `json:"stream"`
+}
+
+// openAIChoice is one response choice, for both the non-streaming and the
+// streaming (delta) shapes.
 type openAIChoice struct {
 	Message openAIMsg `json:"message"`
 	Delta   openAIMsg `json:"delta"`
 }
 
-// openAIChatResponse is the OpenAI response body.
+// openAIChatResponse is the OpenAI /v1/chat/completions body, non-stream and
+// (per event) stream.
 type openAIChatResponse struct {
 	Choices []openAIChoice `json:"choices"`
 	Error   *struct {
@@ -83,6 +88,7 @@ type ollamaError struct {
 	Error string `json:"error"`
 }
 
+// parseOllamaRequest decodes a tunneled Ollama request body.
 func parseOllamaRequest(body io.Reader) (ollamaRequest, error) {
 	var req ollamaRequest
 
@@ -97,8 +103,8 @@ func parseOllamaRequest(body io.Reader) (ollamaRequest, error) {
 	return req, nil
 }
 
-// streaming reports whether the client asked for streaming; Ollama defaults to
-// streaming when the flag is absent.
+// streaming reports whether the client asked for a streamed answer; Ollama
+// defaults to streaming when the flag is absent, so nil means true.
 func (r ollamaRequest) streaming() bool {
 	return r.Stream == nil || *r.Stream
 }
@@ -139,8 +145,8 @@ func buildOpenAIRequest(
 	return httpReq, nil
 }
 
-// messagesFor maps Ollama generate (prompt/system) or chat input to OpenAI
-// messages.
+// messagesFor maps Ollama generate (prompt/system) or chat (messages) input to
+// OpenAI messages.
 func messagesFor(req ollamaRequest) []openAIMsg {
 	if len(req.Messages) > 0 {
 		out := make([]openAIMsg, 0, len(req.Messages))
@@ -163,12 +169,13 @@ func messagesFor(req ollamaRequest) []openAIMsg {
 	return out
 }
 
+// toOpenAIMsg copies an Ollama message to its OpenAI form.
 func toOpenAIMsg(msg ollamaMsg) openAIMsg {
 	return openAIMsg(msg)
 }
 
-// writeNonStreamedResponse decodes a single OpenAI JSON answer and writes
-// one Ollama NDJSON event (done=true) to out.
+// writeNonStreamedResponse decodes a single OpenAI JSON answer from r and writes
+// one Ollama NDJSON event (with done=true) to out.
 func writeNonStreamedResponse(out io.Writer, model, path string, r io.Reader) error {
 	var resp openAIChatResponse
 
@@ -186,8 +193,8 @@ func writeNonStreamedResponse(out io.Writer, model, path string, r io.Reader) er
 	return emitOllama(out, model, path, content, true)
 }
 
-// writeStreamedResponse reads OpenAI server-sent events and emits one Ollama
-// NDJSON event per non-empty content delta, then a terminal done event.
+// writeStreamedResponse reads OpenAI server-sent events from r and emits one
+// Ollama NDJSON event per non-empty content delta, then a terminal done event.
 func writeStreamedResponse(out io.Writer, model, path string, r io.Reader) error {
 	reader := bufio.NewReader(r)
 
@@ -209,6 +216,7 @@ func writeStreamedResponse(out io.Writer, model, path string, r io.Reader) error
 	return emitOllama(out, model, path, "", true)
 }
 
+// writeStreamedEvent decodes one OpenAI SSE payload and emits an Ollama event.
 func writeStreamedEvent(out io.Writer, model, path, data string) error {
 	if data == "" || data == "[DONE]" {
 		return nil
@@ -233,7 +241,7 @@ func writeStreamedEvent(out io.Writer, model, path, data string) error {
 	return emitOllama(out, model, path, content, false)
 }
 
-// contentOf extracts text from a choice, preferring delta (stream) and
+// contentOf extracts the text from a choice, preferring delta (stream) and
 // falling back to message (non-stream).
 func contentOf(choice openAIChoice) string {
 	if choice.Delta.Content != "" {
@@ -243,6 +251,7 @@ func contentOf(choice openAIChoice) string {
 	return choice.Message.Content
 }
 
+// emitOllama writes one Ollama NDJSON event (generate or chat shape by path).
 func emitOllama(out io.Writer, model, path, content string, done bool) error {
 	payload, err := buildOllamaEvent(path, model, content, done)
 	if err != nil {
@@ -252,6 +261,7 @@ func emitOllama(out io.Writer, model, path, content string, done bool) error {
 	return writeLine(out, payload)
 }
 
+// buildOllamaEvent marshals the Ollama event for the given endpoint shape.
 func buildOllamaEvent(path, model, content string, done bool) ([]byte, error) {
 	doneReason := ""
 	if done {
@@ -290,6 +300,7 @@ func writeErrorEvent(out io.Writer, msg string) error {
 	return writeLine(out, payload)
 }
 
+// writeLine writes a JSON payload followed by a newline.
 func writeLine(out io.Writer, payload []byte) error {
 	_, err := out.Write(append(payload, '\n'))
 	if err != nil {

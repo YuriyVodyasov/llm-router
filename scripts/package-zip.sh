@@ -10,8 +10,9 @@
  # The matching cross-build (make build-<os>-<arch>) must have placed
  # bin/node-<os>-<arch>{,.exe} first. Output: dist/llm-router-<ver>_<os>_<arch>.zip
  #
- # Contents: binary + INSTALL.md + LICENSE. No certs are shipped: each cluster
- # generates its own with `-gen-certs` (the dev CA must not be redistributed).
+ # Contents: binary + INSTALL.md + LICENSE + THIRD_PARTY_LICENSES. No certs are
+ # shipped: each cluster generates its own with `-gen-certs` (the dev CA must
+ # not be redistributed).
  set -euo pipefail
 
  usage() {
@@ -61,8 +62,9 @@ trap 'rm -rf "$stage"' EXIT
 cp "$bin" "$stage/llm-router$ext"
 cp "$repo/packaging/install.md" "$stage/INSTALL.md"
 cp "$repo/LICENSE" "$stage/LICENSE"
+cp "$repo/THIRD_PARTY_LICENSES" "$stage/THIRD_PARTY_LICENSES"
 
-( cd "$stage" && zip -X -9 -r "$zip" llm-router$ext INSTALL.md LICENSE >/dev/null )
+( cd "$stage" && zip -X -9 -r "$zip" llm-router$ext INSTALL.md LICENSE THIRD_PARTY_LICENSES >/dev/null )
 
 echo "built: $zip"
 unzip -l "$zip" 2>/dev/null || true

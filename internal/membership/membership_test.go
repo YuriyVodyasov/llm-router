@@ -1,6 +1,7 @@
 package membership
 
 import (
+	"fmt"
 	"strconv"
 	"sync"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/YuriyVodyasov/llm-router/internal/discovery"
+	"github.com/YuriyVodyasov/llm-router/internal/store"
 	"github.com/YuriyVodyasov/llm-router/internal/tunnelfb"
 )
 
@@ -351,6 +353,27 @@ func TestObserveRTTSmoothsAndRequiresKnownPeer(t *testing.T) {
 	}
 }
 
+// TestObserveRTTRemainsMeasuredForSubMillisecondPeer is the P1-A regression:
+// a LAN peer whose round trip is consistently under a millisecond must stay
+// at the measured floor (1 ms) instead of oscillating 1 ↔ 0. A 0 value is the
+// rttUnknownSentinel, so the collapse made a measured peer lose the router
+// tiebreak to a peer that had never been measured.
+func TestObserveRTTRemainsMeasuredForSubMillisecondPeer(t *testing.T) {
+	tbl := New(Config{SelfID: "self"})
+	now := baseTime()
+
+	tbl.ApplyNodeState("lan-peer", "h:4433", stateFor("box"), 3, now)
+
+	for range 20 {
+		tbl.ObserveRTT("lan-peer", 400*time.Microsecond)
+	}
+
+	alive := tbl.Alive(now.Add(time.Second))
+	require.Len(t, alive, 1)
+	assert.EqualValues(t, 1, alive[0].RTTMs,
+		"repeated sub-ms samples must stay at the measured floor, never the unknown sentinel")
+}
+
 func TestAliveCacheServesStableSnapshot(t *testing.T) {
 	tbl := New(Config{SelfID: "self", PeerTimeout: time.Minute})
 	now := baseTime()
@@ -418,4 +441,72 @@ func BenchmarkAliveSnapshot(b *testing.B) {
 			b.Fatalf("unexpected alive count: %d", aliveCount)
 		}
 	}
+}
+
+// TestAliveCacheIgnoresPayloadOnlyMutations pins the P2-R contract: a
+// load/RTT observation on an already-alive peer must NOT rebuild the cached
+// snapshot — only composition changes (a peer appearing or reviving) may.
+func TestAliveCacheIgnoresPayloadOnlyMutations(t *testing.T) {
+	tbl := New(Config{SelfID: "self", PeerTimeout: time.Minute})
+	now := baseTime()
+
+	tbl.ApplyNodeState("peer-1", "h:4433", stateFor("box"), 1, now)
+	tbl.ObserveRTT("peer-1", 100*time.Millisecond)
+
+	first := tbl.Alive(now.Add(time.Second))
+	require.Len(t, first, 1)
+
+	// Payload-only mutations inside the cache window must reuse the snapshot.
+	tbl.ObserveLoad("peer-1", 90, 4, 2, now.Add(2*time.Second))
+	tbl.ObserveRTT("peer-1", 120*time.Millisecond)
+
+	second := tbl.Alive(now.Add(2 * time.Second))
+	require.Len(t, second, 1)
+	assert.Same(t, &first[0], &second[0],
+		"payload-only mutations must not rebuild the snapshot")
+}
+
+// TestAliveCacheRebuildsOnRevive pins the composition-change side of the
+// contract: a dead peer coming back via ObserveLoad must rebuild the snapshot
+// so the revived peer is routable immediately, not after the freshness window.
+func TestAliveCacheRebuildsOnRevive(t *testing.T) {
+	tbl := New(Config{SelfID: "self", PeerTimeout: time.Second})
+	now := baseTime()
+
+	tbl.ApplyNodeState("peer-1", "h:4433", stateFor("box"), 1, now)
+
+	// Expire the peer: past the liveness window, so Alive() drops it.
+	stale := now.Add(2 * time.Second)
+	assert.Empty(t, tbl.Alive(stale), "peer must be dead by then")
+
+	// A fresh load observation proves the peer is alive again.
+	tbl.ObserveLoad("peer-1", 50, 1, 0, stale.Add(time.Second))
+
+	revived := tbl.Alive(stale.Add(time.Second))
+	require.Len(t, revived, 1, "revived peer must be routable immediately")
+	assert.Equal(t, "peer-1", revived[0].ID)
+}
+
+// TestRestoreFromSnapshotsConcurrentSetSelfID pins the P2-J contract: the
+// selfID read in RestoreFromSnapshots must hold the table lock so a
+// concurrent SetSelfID cannot tear it. Run under -race.
+func TestRestoreFromSnapshotsConcurrentSetSelfID(_ *testing.T) {
+	tbl := New(Config{SelfID: "self", PeerTimeout: time.Minute})
+	snaps := []store.PeerSnapshot{
+		{ID: "peer-1", Addr: "h:4433", Gen: 1},
+		{ID: "peer-2", Addr: "h:4433", Gen: 1},
+	}
+
+	var wg sync.WaitGroup
+	for i := range 4 {
+		wg.Go(func() {
+			tbl.SetSelfID(fmt.Sprintf("rot-%d", i))
+		})
+	}
+	wg.Go(func() {
+		for range 50 {
+			tbl.RestoreFromSnapshots(snaps)
+		}
+	})
+	wg.Wait()
 }

@@ -10,7 +10,8 @@ import (
 	"time"
 )
 
-// providerResponseTimeout bounds waiting for the provider's response headers.
+// providerResponseTimeout bounds waiting for the provider's response headers. A legitimate cold start may be slow, but
+// a hung provider must not hold a tunneled stream open indefinitely.
 const providerResponseTimeout = 2 * time.Minute
 
 // providerTransportTune fixes the idle-concurrency of the provider dial pool.
@@ -26,16 +27,16 @@ var (
 	errEmptyBaseURL = errors.New("gateway: empty base url")
 )
 
-// Handler turns one tunneled Ollama request into an OpenAI-compatible call and
-// returns the answer as an Ollama NDJSON reader. Transport-independent: the
-// egress role branches to it without the gateway knowing about QUIC.
+// Handler is the egress-facing gateway: it turns one tunneled Ollama /api/generate or /api/chat request into an
+// OpenAI-compatible call and returns the answer as an Ollama NDJSON reader. It is transport-independent, so the egress
+// role can branch to it without the gateway knowing about QUIC.
 type Handler struct {
 	cfg    *Config
 	client *http.Client
 }
 
-// New returns a handler for the egress role to branch to; a nil config or
-// empty base URL fails fast at startup.
+// New returns a handler ready for the egress role to branch to. A nil config or empty base URL is an error, so the
+// composition root fails fast at startup.
 func New(cfg *Config) (*Handler, error) {
 	if cfg == nil {
 		return nil, errNilConfig
@@ -57,9 +58,9 @@ func New(cfg *Config) (*Handler, error) {
 	return &Handler{cfg: cfg, client: client}, nil
 }
 
-// Do handles one tunneled Ollama request and translates the provider answer to
-// Ollama NDJSON. On any failure it returns a reader over Ollama's {"error":...}
-// envelope, never a transport-level break.
+// Do handles one tunneled Ollama request, calling the OpenAI-compatible provider and translating the answer to Ollama
+// NDJSON. On success it returns a reader over the translated body; on any failure it returns a reader over Ollama's
+// {"error":...} envelope so the client sees a well-formed Ollama response, never a transport-level break.
 func (h *Handler) Do(ctx context.Context, method, path string, body io.Reader) (io.ReadCloser, error) {
 	var buf bytes.Buffer
 
@@ -106,7 +107,8 @@ func (h *Handler) Do(ctx context.Context, method, path string, body io.Reader) (
 	return &errorReader{&buf}, nil
 }
 
-// errorReader is an io.ReadCloser over the finished translated buffer.
+// errorReader is an io.ReadCloser over a finished buffer: the gateway never streams the provider response directly, it
+// translates then hands back the buffer.
 type errorReader struct {
 	*bytes.Buffer
 }

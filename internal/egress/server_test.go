@@ -41,20 +41,3 @@ func TestWSForwardableHeaders(t *testing.T) {
 	assert.Empty(t, hdr.Get("X-Ignored"), "non-handshake headers must not be forwarded")
 	assert.Empty(t, hdr.Get("Authorization"), "auth headers must not be forwarded")
 }
-
-func TestStatusLabel(t *testing.T) {
-	tests := []struct {
-		code int
-		want string
-	}{
-		{code: 200, want: "OK"},
-		{code: 404, want: "Not Found"},
-		{code: 502, want: "Bad Gateway"},
-		{code: 99, want: "unknown"},
-		{code: 600, want: "unknown"},
-	}
-
-	for _, tt := range tests {
-		assert.Equal(t, tt.want, statusLabel(tt.code), "code %d", tt.code)
-	}
-}

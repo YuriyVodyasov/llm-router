@@ -14,8 +14,9 @@ const (
 	txtKeyGen = "gen"
 )
 
-// registerMDNS publishes _ollama-tunnel._udp.<local>; node id goes in TXT
-// records because resolvers may rewrite conflicting instance names but never TXT.
+// registerMDNS publishes the node as _ollama-tunnel._udp.<local>. Instance
+// name and TXT records both carry the node id: instance names can be
+// rewritten by resolvers on conflicts, TXT cannot.
 func registerMDNS(cfg Config, a Announcement) *zeroconf.Server {
 	server, err := zeroconf.Register(cfg.NodeID, serviceType, serviceDomain, cfg.QUICPort, txtRecords(a), nil)
 	if err != nil {
@@ -27,6 +28,7 @@ func registerMDNS(cfg Config, a Announcement) *zeroconf.Server {
 	return server
 }
 
+// browseMDNS consumes mDNS entries until ctx is done.
 func browseMDNS(ctx context.Context, selfID string, onAnnouncement func(Announcement)) {
 	resolver, resolverErr := zeroconf.NewResolver(nil)
 	if resolverErr != nil {
@@ -35,7 +37,7 @@ func browseMDNS(ctx context.Context, selfID string, onAnnouncement func(Announce
 		return
 	}
 
-	entries := make(chan *zeroconf.ServiceEntry, 16) //nolint:mnd // small decoupling buffer
+	entries := make(chan *zeroconf.ServiceEntry, 16) //nolint:mnd // small buffer to decouple sender from receiver
 
 	browseErr := resolver.Browse(ctx, serviceType, serviceDomain, entries)
 	if browseErr != nil {

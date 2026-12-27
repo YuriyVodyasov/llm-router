@@ -76,7 +76,7 @@ func TestConnCacheSingleFlightSharesOneDial(t *testing.T) {
 
 	const callers = 10
 
-	conns := make([]quicx.Connection, callers)
+	conns := make([]quicx.Conn, callers)
 
 	var wg sync.WaitGroup
 

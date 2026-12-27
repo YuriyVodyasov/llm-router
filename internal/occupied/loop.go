@@ -6,12 +6,15 @@ import (
 	"time"
 )
 
+// defaultSampleInterval is the auto-occupation sampling cadence.
 const defaultSampleInterval = 2 * time.Second
 
+// flipHandler reports each effective-state transition (occupied + auto flag).
 type flipHandler func(occupied, auto bool)
 
-// Sample feeds the detector from src on a timer, invoking flip on each
-// effective-state change.
+// Sample reads utilization from src on a timer and feeds the detector,
+// invoking flip each time the effective occupied state changes. The loop
+// returns when ctx is canceled.
 func Sample(ctx context.Context, detector *Detector, src Source, interval time.Duration, flip flipHandler) {
 	if interval <= 0 {
 		interval = defaultSampleInterval
@@ -32,8 +35,8 @@ func Sample(ctx context.Context, detector *Detector, src Source, interval time.D
 	}
 }
 
-// poll performs one read+observe. A skipped reading (ok=false, e.g. warm-up)
-// leaves the window untouched, so the detector keeps its last good reading.
+// poll performs one read+observe. A skipped reading (ok=false — the source has
+// no value this tick, warm-up or otherwise) leaves the window untouched.
 func poll(ctx context.Context, detector *Detector, src Source, flip flipHandler) {
 	value, ok, err := src.Next(ctx)
 	if err != nil {

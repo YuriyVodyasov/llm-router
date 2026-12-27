@@ -2,9 +2,12 @@ package cluster
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -170,7 +173,7 @@ func TestSyncOnceSurvivesBlackHoledPeer(t *testing.T) {
 		merged = map[string]bool{}
 	)
 
-	syncer.OnPeerState = func(peerID, _ string, _ tunnelfb.NodeStateInfo) {
+	syncer.OnPeerState = func(_ context.Context, peerID, _ string, _ tunnelfb.NodeStateInfo) {
 		mu.Lock()
 		defer mu.Unlock()
 
@@ -207,4 +210,92 @@ func TestSyncOnceSurvivesBlackHoledPeer(t *testing.T) {
 			assert.Zero(t, peer.RTTMs, "failed dials say nothing about latency")
 		}
 	}
+}
+func TestSyncFailureReason(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "deadline", err: context.DeadlineExceeded, want: "timeout"},
+		{name: "wrapped deadline", err: fmt.Errorf("read: %w", context.DeadlineExceeded), want: "timeout"},
+		{name: "canceled", err: context.Canceled, want: "canceled"},
+		{name: "wrapped canceled", err: fmt.Errorf("sync read canceled: %w", context.Canceled), want: "canceled"},
+		{name: "protocol", err: membership.ErrNoPeerState, want: "protocol"},
+		{name: "wrapped protocol", err: fmt.Errorf("peer: %w", membership.ErrNoPeerState), want: "protocol"},
+		{name: "other", err: errors.New("boom"), want: "error"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, syncFailureReason(tt.err))
+		})
+	}
+}
+
+// TestRestartDiscoveryAfterStopIsNoop pins the shutdown race: once the plane
+// is marked stopped (WaitLoops), a discovery restart (twin recovery from a
+// control stream) must be a no-op — no new loop may be launched, and no
+// WaitGroup Add may happen while WaitLoops is waiting on the counter.
+func TestRestartDiscoveryAfterStopIsNoop(t *testing.T) {
+	p := testPlane(nil, nil, nil)
+
+	var launches atomic.Int32
+	p.launchDiscovery = func(ctx context.Context) {
+		launches.Add(1)
+		<-ctx.Done()
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	p.mu.Lock()
+	p.clusterCtx = ctx
+	p.discCancel = cancel
+	p.mu.Unlock()
+
+	p.wg.Go(func() { p.launchDiscovery(ctx) })
+	require.Eventually(t, func() bool { return launches.Load() == 1 },
+		2*time.Second, 5*time.Millisecond, "discovery loop must launch")
+
+	p.stop()
+	p.restartDiscovery()
+
+	require.Equal(t, int32(1), launches.Load(), "restart after stop must not launch a new loop")
+
+	cancel()
+	p.wg.Wait()
+}
+
+// TestRestartDiscoveryBeforeStopLaunches proves the restart path is live
+// while the loops are still draining: a rotation must swap the discovery
+// loop for one announcing the rotated id (the whole point of the restart).
+func TestRestartDiscoveryBeforeStopLaunches(t *testing.T) {
+	p := testPlane(nil, nil, nil)
+
+	var launches atomic.Int32
+	p.launchDiscovery = func(ctx context.Context) {
+		launches.Add(1)
+		<-ctx.Done()
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	p.mu.Lock()
+	p.clusterCtx = ctx
+	p.discCancel = cancel
+	p.mu.Unlock()
+
+	p.wg.Go(func() { p.launchDiscovery(ctx) })
+	require.Eventually(t, func() bool { return launches.Load() == 1 },
+		2*time.Second, 5*time.Millisecond, "discovery loop must launch")
+
+	p.restartDiscovery()
+
+	require.Eventually(t, func() bool { return launches.Load() == 2 },
+		2*time.Second, 5*time.Millisecond, "restart must launch a second loop before stop")
+
+	cancel()
+	p.wg.Wait()
 }

@@ -13,44 +13,78 @@ import (
 
 // Identity is the node's persistent identity: the ID is generated once and
 // survives restarts; hostname tracks the current machine name. Fingerprint
-// binds the row to the physical machine so a cloned database is detected.
+// binds the row to the physical machine so a cloned database (VM image, dd
+// copy) is detected and rotated instead of producing identity twins.
 type Identity struct {
 	ID          string
 	Hostname    string
 	Fingerprint string
 	CreatedAt   time.Time
 
-	// Rotated is set when this call regenerated the ID (clone detected).
+	// Rotated reports that this call regenerated the ID (fingerprint mismatch — clone detected).
 	Rotated bool
 }
 
-// GetOrCreateIdentity returns the stored identity or creates a fresh UUID v7.
-// A non-empty fingerprint enables clone detection: a mismatch rotates the ID
-// before the node joins. Empty fingerprint fails open (runtime twin detection
-// still applies).
+// GetOrCreateIdentity returns the stored identity or creates one with a fresh
+// UUID v7. A renamed machine updates the stored hostname, not the ID; a
+// non-empty fingerprint enables clone detection (mismatch rotates the ID
+// before the node joins). Empty fingerprint fails open.
+//
+// The identity table is a singleton by contract (P1-D): the read-or-insert runs
+// in one IMMEDIATE transaction (see the DSN in Open) so a racing writer
+// serializes behind us instead of slipping between the read and the INSERT.
 func (s *Store) GetOrCreateIdentity(ctx context.Context, hostname, fingerprint string) (Identity, error) {
-	storedFP, createdAtN, err := s.readIdentity(ctx)
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		return s.createIdentity(ctx, hostname, fingerprint)
-	case err != nil:
-		return Identity{}, err
-	}
-
-	id, err := s.readIdentityID(ctx)
+	ident, created, err := s.readOrCreateIdentity(ctx, hostname, fingerprint)
 	if err != nil {
 		return Identity{}, err
 	}
 
-	ident := Identity{
-		ID:          id,
-		Hostname:    "",
-		Fingerprint: storedFP,
-		CreatedAt:   time.Unix(0, createdAtN),
-		Rotated:     false,
+	if created {
+		return ident, nil
 	}
 
-	ident, rotated, err := s.resolveFingerprint(ctx, ident, hostname, storedFP, fingerprint, id)
+	return s.resolveExistingIdentity(ctx, ident, hostname, fingerprint)
+}
+
+// readOrCreateIdentity returns the stored identity, inserting one only when the
+// table is empty. created reports whether this call inserted the returned row;
+// a loser of the insert race gets the winner's row back with created=false and
+// adopts it like any pre-existing identity (P1-D).
+func (s *Store) readOrCreateIdentity(ctx context.Context, hostname, fingerprint string) (Identity, bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Identity{}, false, fmt.Errorf("begin identity tx: %w", err)
+	}
+
+	defer func() { _ = tx.Rollback() }()
+
+	row, err := readIdentityRow(ctx, tx)
+	switch {
+	case err == nil:
+		return row, false, nil
+	case !errors.Is(err, sql.ErrNoRows):
+		return Identity{}, false, fmt.Errorf("read identity: %w", err)
+	}
+
+	row, inserted, err := insertIdentity(ctx, tx, hostname, fingerprint)
+	if err != nil {
+		return Identity{}, false, err
+	}
+
+	err = tx.Commit()
+	if err != nil {
+		return Identity{}, false, fmt.Errorf("commit identity: %w", err)
+	}
+
+	return row, inserted, nil
+}
+
+// resolveExistingIdentity applies clone detection, fingerprint adoption and the
+// hostname refresh to a row that already existed (read from disk or adopted after a lost race).
+func (s *Store) resolveExistingIdentity(
+	ctx context.Context, ident Identity, hostname, fingerprint string,
+) (Identity, error) {
+	ident, rotated, err := s.resolveFingerprint(ctx, ident, hostname, ident.Fingerprint, fingerprint, ident.ID)
 	if err != nil {
 		return Identity{}, err
 	}
@@ -62,8 +96,8 @@ func (s *Store) GetOrCreateIdentity(ctx context.Context, hostname, fingerprint s
 	return s.updateHostnameIfNeeded(ctx, ident, hostname)
 }
 
-// resolveFingerprint handles clone detection and fingerprint adoption; it
-// returns the possibly-rotated identity and whether rotation happened.
+// resolveFingerprint handles clone detection and fingerprint adoption; returns the (possibly rotated) identity and
+// whether rotation happened.
 func (s *Store) resolveFingerprint(
 	ctx context.Context,
 	ident Identity,
@@ -99,22 +133,37 @@ func (s *Store) resolveFingerprint(
 	return ident, false, nil
 }
 
-// RotateIdentity force-regenerates the node id (runtime twin recovery),
-// rebinding the single identity row to the current host.
+// RotateIdentity force-regenerates the node id (runtime twin recovery), rebinding the single identity row to the
+// current host.
 func (s *Store) RotateIdentity(ctx context.Context, hostname, fingerprint string) (Identity, error) {
 	return s.rotateIdentity(ctx, hostname, fingerprint)
 }
 
 func (s *Store) rotateIdentity(ctx context.Context, hostname, fingerprint string) (Identity, error) {
-	var rowCount int
-
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM identity`).Scan(&rowCount)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return Identity{}, fmt.Errorf("count identity rows: %w", err)
+		return Identity{}, fmt.Errorf("begin rotate identity tx: %w", err)
 	}
 
-	if rowCount == 0 {
-		return s.createIdentity(ctx, hostname, fingerprint) // nothing to rotate — seed fresh
+	defer func() { _ = tx.Rollback() }()
+
+	_, err = readIdentityRow(ctx, tx)
+	if errors.Is(err, sql.ErrNoRows) {
+		row, _, insErr := insertIdentity(ctx, tx, hostname, fingerprint) // nothing to rotate — seed fresh
+		if insErr != nil {
+			return Identity{}, insErr
+		}
+
+		err = tx.Commit()
+		if err != nil {
+			return Identity{}, fmt.Errorf("commit seeded identity: %w", err)
+		}
+
+		return row, nil
+	}
+
+	if err != nil {
+		return Identity{}, fmt.Errorf("read rotating identity: %w", err)
 	}
 
 	id, err := uuid.NewV7()
@@ -122,21 +171,27 @@ func (s *Store) rotateIdentity(ctx context.Context, hostname, fingerprint string
 		return Identity{}, fmt.Errorf("generate rotated node id: %w", err)
 	}
 
-	prevID, err := s.readIdentityID(ctx)
-	if err != nil {
-		return Identity{}, fmt.Errorf("read rotating identity: %w", err)
-	}
-
 	now := time.Now()
 
-	const upd = `UPDATE identity SET id = ?, hostname = ?, fingerprint = ?, ` +
-		`created_at = ? WHERE id = ?`
+	// Collapse legacy twins first: the UPDATE below rewrites the whole row
+	// (the table is a singleton), and leaving a second row would let a later read resolve to the stale id.
+	_, err = tx.ExecContext(ctx, `DELETE FROM identity WHERE rowid <> (SELECT MIN(rowid) FROM identity)`)
+	if err != nil {
+		return Identity{}, fmt.Errorf("dedupe identity before rotation: %w", err)
+	}
 
-	_, err = s.db.ExecContext(ctx, upd, id.String(), hostname, fingerprint, now.UnixNano(), prevID)
+	const upd = `UPDATE identity SET id = ?, hostname = ?, fingerprint = ?, created_at = ?`
+
+	_, err = tx.ExecContext(ctx, upd, id.String(), hostname, fingerprint, now.UnixNano())
 	if err != nil {
 		return Identity{}, fmt.Errorf("rotate identity: %w", err)
 	}
 
+	err = tx.Commit()
+	if err != nil {
+		return Identity{}, fmt.Errorf("commit rotated identity: %w", err)
+	}
+
 	return Identity{
 		ID:          id.String(),
 		Hostname:    hostname,
@@ -146,83 +201,104 @@ func (s *Store) rotateIdentity(ctx context.Context, hostname, fingerprint string
 	}, nil
 }
 
-func (s *Store) readIdentityID(ctx context.Context) (string, error) {
-	const q = `SELECT id FROM identity LIMIT 1`
-
-	var id string
-
-	err := s.db.QueryRowContext(ctx, q).Scan(&id)
-	if err != nil {
-		return "", fmt.Errorf("read identity id: %w", err)
-	}
-
-	return id, nil
+// queryRower is the subset of *sql.DB / *sql.Tx the identity reads need, so a read can run inside the same transaction
+// as the guarded insert.
+type queryRower interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
-// readIdentity returns (fingerprint, created_at).
-func (s *Store) readIdentity(ctx context.Context) (string, int64, error) {
-	const identityQuery = `SELECT fingerprint, created_at FROM identity LIMIT 1`
+// identityQuery reads the one identity row. ORDER BY rowid makes the read
+// deterministic even on a legacy database that still holds twins: the oldest
+// row is the original identity (P1-D); without ORDER BY SQLite may return any row.
+const identityQuery = `SELECT id, hostname, fingerprint, created_at FROM identity ORDER BY rowid LIMIT 1`
 
+// readIdentityRow returns the identity row, or sql.ErrNoRows (unwrapped, so callers can branch on it) when the table
+// is empty.
+func readIdentityRow(ctx context.Context, reader queryRower) (Identity, error) {
 	var (
-		fingerprint string
-		createdAtN  int64
+		ident     Identity
+		createdAt int64
 	)
 
-	err := s.db.QueryRowContext(ctx, identityQuery).Scan(&fingerprint, &createdAtN)
+	err := reader.QueryRowContext(ctx, identityQuery).
+		Scan(&ident.ID, &ident.Hostname, &ident.Fingerprint, &createdAt)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return "", 0, err
-		}
-
-		return "", 0, fmt.Errorf("read identity: %w", err)
+		return Identity{}, err
 	}
 
-	return fingerprint, createdAtN, nil
+	ident.CreatedAt = time.Unix(0, createdAt)
+
+	return ident, nil
 }
 
-func (s *Store) createIdentity(ctx context.Context, hostname, fingerprint string) (Identity, error) {
+// insertIdentityIfEmpty inserts a fresh identity row unless the table already
+// holds one — the guard keeps the table a singleton across handles and
+// processes (P1-D). The caller must hold the write lock (BeginTx), otherwise
+// the NOT EXISTS check and the INSERT are not one atomic step.
+const insertIdentityIfEmpty = `INSERT INTO identity (id, hostname, fingerprint, created_at)
+SELECT ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM identity)`
+
+// insertIdentity runs the guarded insert on tx and returns the row actually
+// stored — ours when the insert landed, the winner's when it did not.
+func insertIdentity(ctx context.Context, tx *sql.Tx, hostname, fingerprint string) (Identity, bool, error) {
 	id, err := uuid.NewV7()
 	if err != nil {
-		return Identity{}, fmt.Errorf("generate node id: %w", err)
+		return Identity{}, false, fmt.Errorf("generate node id: %w", err)
 	}
 
 	now := time.Now()
 
-	const insertIdentityQuery = `INSERT INTO identity (id, hostname, fingerprint, created_at) VALUES (?, ?, ?, ?)`
-
-	_, err = s.db.ExecContext(ctx, insertIdentityQuery, id.String(), hostname, fingerprint, now.UnixNano())
+	res, err := tx.ExecContext(ctx, insertIdentityIfEmpty, id.String(), hostname, fingerprint, now.UnixNano())
 	if err != nil {
-		return Identity{}, fmt.Errorf("insert identity: %w", err)
+		return Identity{}, false, fmt.Errorf("insert identity: %w", err)
 	}
 
-	return Identity{
-		ID:          id.String(),
-		Hostname:    hostname,
-		Fingerprint: fingerprint,
-		CreatedAt:   now,
-		Rotated:     false,
-	}, nil
+	inserted, err := res.RowsAffected()
+	if err != nil {
+		return Identity{}, false, fmt.Errorf("identity insert result: %w", err)
+	}
+
+	row, err := readIdentityRow(ctx, tx)
+	if err != nil {
+		return Identity{}, false, fmt.Errorf("read identity after insert: %w", err)
+	}
+
+	return row, inserted == 1, nil
 }
 
-func (s *Store) updateHostnameIfNeeded(ctx context.Context, ident Identity, hostname string) (Identity, error) {
-	const q = `SELECT hostname FROM identity WHERE id = ?`
-
-	var current string
-
-	err := s.db.QueryRowContext(ctx, q, ident.ID).Scan(&current)
+// repairIdentityTwins restores the singleton invariant on a database written by
+// a pre-P1-D binary (or two processes sharing one file): the oldest row is the
+// original identity; the extras are duplicates of a lost insert race and are deleted.
+func repairIdentityTwins(ctx context.Context, db *sql.DB) error {
+	res, err := db.ExecContext(
+		ctx, `DELETE FROM identity WHERE rowid <> (SELECT MIN(rowid) FROM identity)`,
+	)
 	if err != nil {
-		return Identity{}, fmt.Errorf("read hostname: %w", err)
+		return fmt.Errorf("repair identity twins: %w", err)
 	}
 
-	if current == hostname || hostname == "" {
-		ident.Hostname = current
+	removed, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("count repaired identity rows: %w", err)
+	}
 
+	if removed > 0 {
+		slog.Warn("store: repaired identity twins: kept the oldest row", "removed", removed)
+	}
+
+	return nil
+}
+
+// updateHostnameIfNeeded refreshes the stored hostname after a machine rename;
+// the current hostname comes from the row the caller already read, so this is one write at most.
+func (s *Store) updateHostnameIfNeeded(ctx context.Context, ident Identity, hostname string) (Identity, error) {
+	if ident.Hostname == hostname || hostname == "" {
 		return ident, nil
 	}
 
 	const upd = `UPDATE identity SET hostname = ? WHERE id = ?`
 
-	_, err = s.db.ExecContext(ctx, upd, hostname, ident.ID)
+	_, err := s.db.ExecContext(ctx, upd, hostname, ident.ID)
 	if err != nil {
 		return Identity{}, fmt.Errorf("update hostname: %w", err)
 	}
@@ -230,55 +306,4 @@ func (s *Store) updateHostnameIfNeeded(ctx context.Context, ident Identity, host
 	ident.Hostname = hostname
 
 	return ident, nil
-}
-
-// migrateIdentityFingerprint adds the fingerprint column to pre-existing
-// identity tables; fresh databases get it from the schema constant.
-func migrateIdentityFingerprint(ctx context.Context, db *sql.DB) error {
-	rows, err := db.QueryContext(ctx, `PRAGMA table_info(identity)`)
-	if err != nil {
-		return fmt.Errorf("list identity columns: %w", err)
-	}
-
-	defer rows.Close()
-
-	hasFingerprint := false
-
-	for rows.Next() {
-		var (
-			cid       int
-			name      string
-			ctype     string
-			notNull   int
-			dfltValue any
-			pk        int
-		)
-
-		scanErr := rows.Scan(&cid, &name, &ctype, &notNull, &dfltValue, &pk)
-		if scanErr != nil {
-			return fmt.Errorf("scan identity columns: %w", scanErr)
-		}
-
-		if name == "fingerprint" {
-			hasFingerprint = true
-		}
-	}
-
-	err = rows.Err()
-	if err != nil {
-		return fmt.Errorf("iterate identity columns: %w", err)
-	}
-
-	if hasFingerprint {
-		return nil
-	}
-
-	_, err = db.ExecContext(ctx, `ALTER TABLE identity ADD COLUMN fingerprint TEXT NOT NULL DEFAULT ''`)
-	if err != nil {
-		return fmt.Errorf("add fingerprint column: %w", err)
-	}
-
-	slog.Info("store: migrated identity table: added fingerprint column")
-
-	return nil
 }

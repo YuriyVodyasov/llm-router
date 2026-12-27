@@ -2,7 +2,8 @@
 
 package hostid
 
-// platformMachineID is unimplemented here; callers fail open.
+// platformMachineID has no implementation for this platform; callers fail
+// open (no boot-time binding, runtime detection still applies).
 func platformMachineID() string {
 	return ""
 }

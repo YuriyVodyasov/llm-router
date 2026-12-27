@@ -15,7 +15,8 @@ import (
 	"github.com/YuriyVodyasov/llm-router/internal/tunnelfb"
 )
 
-// resourcesInterval is the telemetry cadence.
+// resourcesInterval is the telemetry cadence: one synchronized pass gathers
+// GPU summary, RAM/swap, load average and the occupied detector's sample.
 const resourcesInterval = 2 * time.Second
 
 // resourcesSnapshot bundles everything the periodic resource loop gathers.
@@ -24,17 +25,17 @@ type resourcesSnapshot struct {
 	sys sysinfo.Snapshot
 }
 
-// LoadSource exposes live tunnel concurrency for self-announcements; satisfied
-// by *egress.Server (interface so tests can fake it). LastBusy reports the
-// timestamp of the most recent local-Ollama 503.
+// LoadSource exposes live tunnel concurrency for self-announcements;
+// satisfied by *egress.Server (kept as an interface so tests can fake it).
+// LastBusy reports the timestamp of the node's most recent local-Ollama 503.
 type LoadSource interface {
 	CurrentLoad() tunnelfb.LoadInfo
 	LastBusy() time.Time
 }
 
-// busyCooldown bounds how long a local-Ollama 503 (scheduler queue full, a
-// peak signal) keeps the node busy — long enough to outlast the 2 s cadence,
-// short enough to recover once the queue clears.
+// busyCooldown is how long a local-Ollama 503 keeps the node marked busy:
+// long enough to outlast the 2 s cadence, short enough to recover when the
+// queue clears.
 const busyCooldown = 15 * time.Second
 
 // readSysinfo, readGPU, readPS and readLlmStat are package vars so tests can
@@ -48,9 +49,9 @@ var (
 	readLlmStat = llmstat.Sample
 )
 
-// telemetry owns the resource snapshot (GPU + memory + load), the tunnel load
-// feed, the Ollama /api/ps busy feed and the occupied detector sampling, all
-// driven by one synchronized loop.
+// telemetry owns the resource snapshot (GPU + memory + load), the live tunnel
+// load feed, the Ollama /api/ps busy feed and the occupied detector sampling,
+// all driven by one synchronized loop.
 type telemetry struct {
 	detector  *occupied.Detector
 	bump      func()
@@ -84,9 +85,9 @@ func (t *telemetry) Serve(ctx context.Context) {
 	t.wg.Go(func() { t.loop(ctx) })
 }
 
-// loop gathers hardware telemetry (GPU, RAM/swap, load) and feeds the combined
-// utilization into the occupied detector on one cadence; a busy/free flip bumps
-// the generation so peers learn it.
+// loop refreshes local hardware telemetry and feeds the occupied detector on
+// the same cadence (one synchronized pass). A state flip bumps the generation
+// so peers learn the node went occupied/free.
 func (t *telemetry) loop(ctx context.Context) {
 	src := occupied.NewMaxSource(
 		occupied.NewCPU(),
@@ -114,9 +115,9 @@ func (t *telemetry) loop(ctx context.Context) {
 	}
 }
 
-// observe reads one sample, feeds the detector and bumps the generation on a
-// busy/free flip; the warm-up call discards the CPU baseline so the average
-// starts clean.
+// observe reads one utilization sample, feeds the detector and bumps the
+// generation on a busy/free flip. The warm-up call discards the CPU source's
+// first (baseline) reading so the average starts clean.
 func (t *telemetry) observe(ctx context.Context, src occupied.Source, warmUp bool) {
 	value, ok, err := src.Next(ctx)
 	if err != nil {
@@ -137,10 +138,12 @@ func (t *telemetry) observe(ctx context.Context, src occupied.Source, warmUp boo
 	}
 }
 
-// sample preserves the last good reading on transient errors: a failed sysinfo
-// or GPU read must not announce zeros (which would misroute the router onto a
-// busy node). Each pass copies the prior snapshot so concurrent readers keep the
-// old pointer instead of racing an in-place write.
+// sample preserves the last good reading on transient errors: a failed
+// sysinfo or GPU read must not announce zeros, only overwrite what
+// succeeded. Each pass copies the previous snapshot into a fresh value, so
+// concurrent readers keep the old pointer instead of racing an in-place
+// field write. The GPU summary keeps its last good reading on a discovery
+// failure just like sysinfo.
 func (t *telemetry) sample() {
 	snap := newResourcesSnapshot()
 
@@ -227,14 +230,16 @@ func (s gpuSource) Next(context.Context) (float64, bool, error) {
 	return float64(snap.gpu.MaxUtilPct), true, nil
 }
 
-// tunnelSource adapts the live tunnel inflight counter to occupied.Source: an
-// egress role proxying traffic to the local Ollama is occupied by its user.
+// tunnelSource adapts the live tunnel inflight counter to occupied.Source:
+// an egress role proxying traffic to the local Ollama is occupied by its
+// user. A node without an egress role stays in permanent warm-up.
 type tunnelSource struct {
 	telemetry *telemetry
 }
 
-// Next reports 100% while any upstream stream is in flight (Ollama's queue-full
-// 503 only fires later); zero when none and before the egress role attached.
+// Next reports 100% while any upstream proxy stream is in flight (Ollama's
+// queue-full 503 only fires later; an active request is now the busy signal);
+// zero when none are in flight and before the egress role attached.
 func (s tunnelSource) Next(_ context.Context) (float64, bool, error) {
 	inflight, _ := s.telemetry.loadSnapshot()
 	if inflight == 0 {
@@ -245,16 +250,17 @@ func (s tunnelSource) Next(_ context.Context) (float64, bool, error) {
 }
 
 // psBusySource adapts Ollama's /api/ps resident-model list to occupied.Source:
-// a model kept in VRAM (size_vram>0, not yet expired) means the user is using
-// it even when the CPU/GPU heuristic reads idle. A missing/erring Ollama or
-// empty resident list contributes nothing.
+// a model kept in VRAM (size_vram>0 and not yet expired) means the user is
+// using it, even when CPU/GPU reads idle. Missing Ollama/empty list/read
+// error contributes nothing.
 type psBusySource struct {
 	telemetry *telemetry
 }
 
-// Next reports 100% while Ollama keeps at least one model resident in VRAM
-// past its keep-alive deadline; otherwise warm-up. A read error skips the
-// reading — a hung Ollama neither pins the node busy nor fails the tick.
+// Next reports 100% while Ollama keeps at least one model resident in VRAM past
+// its keep-alive deadline; otherwise it stays in warm-up. A read error is
+// skipped, so a hung or absent Ollama neither pins the node busy nor fails the
+// whole tick.
 func (s psBusySource) Next(ctx context.Context) (float64, bool, error) {
 	if s.telemetry.ollamaURL == "" {
 		return 0, false, nil
@@ -278,9 +284,9 @@ func (s psBusySource) Next(ctx context.Context) (float64, bool, error) {
 }
 
 // busySource adapts the egress role's last local-Ollama 503 timestamp to
-// occupied.Source: the strictest busy signal (scheduler queue full) but a late
-// one; it marks the node busy for busyCooldown so the auto layer reacts even
-// when CPU/GPU/ps read idle in the gap.
+// occupied.Source: a 503 is Ollama's scheduler queue full, the strictest busy
+// signal but a late one. It marks the node busy for busyCooldown after each
+// 503; before any 503 it stays in permanent warm-up.
 type busySource struct {
 	telemetry *telemetry
 }
@@ -296,15 +302,17 @@ func (s busySource) Next(_ context.Context) (float64, bool, error) {
 	return 100, true, nil //nolint:mnd // busy scale
 }
 
-// llmstatSource adapts the local llama-server slot state to occupied.Source. A
-// busy generating slot is the most precise "a user is generating now" signal
-// the other heuristics lack; no server or a failed probe stays in warm-up
-// (keep-last-good, as gpuinfo), so absence is never read as free.
+// llmstatSource adapts the local llama-server slot state to occupied.Source:
+// a slot busy generating (/health "no slot available", D-3, refined by /metrics
+// counters D-4) is the most precise "a user is generating right now" signal.
+// A node with no llama-server or a failed probe stays in warm-up (keep-last-good).
 type llmstatSource struct {
 	telemetry *telemetry
 }
 
-// Next reports 100% while a local llama-server slot is busy; otherwise warm-up.
+// Next reports 100% while a local llama-server slot is busy; otherwise it stays
+// in warm-up. A missing reading (ok == false) is skipped so it neither pins the
+// node busy nor fails the whole tick.
 func (s llmstatSource) Next(_ context.Context) (float64, bool, error) {
 	snap, ok := readLlmStat()
 	if !ok {

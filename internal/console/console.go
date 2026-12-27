@@ -1,5 +1,5 @@
-// Package console serves the node's web UI (cluster topology, models,
-// settings, occupied toggle) as a thin transport layer over Config callbacks.
+// Package console serves the node's web UI on its own port. It is a thin
+// transport layer — all state lives behind the callbacks in Config.
 package console
 
 import (
@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/YuriyVodyasov/llm-router/internal/httpsrv"
 	"github.com/YuriyVodyasov/llm-router/internal/membership"
 	"github.com/YuriyVodyasov/llm-router/internal/occupied"
 	"github.com/YuriyVodyasov/llm-router/internal/router"
@@ -26,12 +27,12 @@ import (
 //go:embed index.html routing.html
 var files embed.FS
 
-const consoleReadHeaderTimeout = 5 * time.Second
+// consoleMaxBody caps mutating form bodies; same value as ingress.probeCap
+// but different semantics (form bodies vs. routing probe) — keep separate.
 const consoleMaxBody = 64 * 1024
-const consoleIdleTimeout = 2 * time.Minute
 
-// Config wires the console to the running node; nil callbacks make the
-// affected view render empty and mutations fail with 503.
+// Config wires the console to the running node; nil callbacks render empty
+// views and fail mutations with 503.
 type Config struct {
 	Addr string // e.g. "127.0.0.1:8081"
 
@@ -40,8 +41,8 @@ type Config struct {
 	CertFile string
 	KeyFile  string
 
-	// BasicAuth, when non-nil, requires HTTP Basic Auth on every route; the
-	// password is compared in constant time and should come from env/_FILE.
+	// BasicAuth requires HTTP Basic Auth on every route; the password is
+	// compared in constant time — provide it via env or a _FILE, not argv.
 	BasicAuth *BasicAuthConfig
 
 	DB     *store.Store // read-only access for the settings list
@@ -49,26 +50,24 @@ type Config struct {
 	Self   func() tunnelfb.NodeStateInfo
 	Models func() []tunnelfb.ModelEntry // local registry snapshot
 
-	// SelfAddr is this node's advertised QUIC address (host:port), or "" when
-	// none is resolvable.
+	// SelfAddr is this node's advertised QUIC address (host:port), or "".
 	SelfAddr func() string
 
-	// Occupied reports the detector status; SetOccupied applies the manual
-	// override, persists it and bumps the generation.
+	// Occupied reports the detector status; SetOccupied applies the manual override.
 	Occupied    func() occupied.Status
 	SetOccupied func(occupied bool) error
 
-	// SetShare persists the share (inbound routing) opt-out and bumps the
-	// generation; Shared reports the current value.
+	// SetShare applies the share (inbound routing) opt-out and persists it; Shared reports the current value.
 	Shared   func() bool
 	SetShare func(shared bool) error
 
-	// SetSetting writes a cluster setting as this node; version/stamping and
-	// generation bumps happen on the runtime side.
+	// SetSetting writes a cluster setting as this node; version bump and
+	// generation bump happen on the runtime side (replicates via state sync).
 	SetSetting func(key, value string) error
 
-	// RoutingRules returns the active routing rules; SetRoutingRules persists a
-	// full set. The runtime marshals, validates and replicates it.
+	// RoutingRules returns the active rules for the editor; nil-safe.
+	// SetRoutingRules persists the full set as this node (console is
+	// transport-only; the runtime marshals, validates and replicates it).
 	RoutingRules    func() []router.RoutingRule
 	SetRoutingRules func(rules []router.RoutingRule) error
 }
@@ -128,7 +127,7 @@ func New(cfg Config) http.Handler {
 	return handler
 }
 
-// basicAuth guards every route with HTTP Basic Auth, comparing in constant time.
+// basicAuth guards every route with HTTP Basic Auth (constant-time compare).
 func basicAuth(next http.Handler, auth BasicAuthConfig) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user, pass, ok := r.BasicAuth()
@@ -143,10 +142,14 @@ func basicAuth(next http.Handler, auth BasicAuthConfig) http.Handler {
 	})
 }
 
+// constantTimeEqual compares in constant time; length mismatch is not masked
+// (both sides are operator-supplied strings of known shape).
 func constantTimeEqual(a, b string) bool {
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
+// serveErrs carries the (single) ListenAndServe result for both the normal
+// and shutdown paths.
 func listenAndServe(srv *http.Server, cfg Config) error {
 	if cfg.CertFile != "" || cfg.KeyFile != "" {
 		return srv.ListenAndServeTLS(cfg.CertFile, cfg.KeyFile)
@@ -155,8 +158,9 @@ func listenAndServe(srv *http.Server, cfg Config) error {
 	return srv.ListenAndServe()
 }
 
-// ValidateBind refuses an off-loopback bind without credentials (CSRF); Basic
-// Auth exempts it, TLS alone does not. Empty addr (disabled) is accepted.
+// ValidateBind refuses a non-loopback bind without credentials: a forged
+// page would turn into a successful mutation (CSRF). Basic Auth is exempt;
+// TLS is not (it does not stop a same-origin forged POST). Empty addr is accepted.
 func ValidateBind(addr string, auth *BasicAuthConfig) error {
 	if isLoopback(addr) || auth != nil {
 		return nil
@@ -165,12 +169,14 @@ func ValidateBind(addr string, auth *BasicAuthConfig) error {
 	return fmt.Errorf("%w: %q", errRemoteBind, addr)
 }
 
-// errRemoteBind is the base error for an off-loopback bind without credentials.
+// errRemoteBind is the base error for a console exposed off loopback without
+// credentials (a CSRF exposure); the bind address is added by ValidateBind.
 var errRemoteBind = errors.New(
 	"bind is reachable off the local host without Basic Auth; set -console-user or bind 127.0.0.1 (CSRF risk)",
 )
 
-// isLoopback reports whether addr's host is loopback; an unparseable addr is safe.
+// isLoopback reports whether the host part of addr is loopback; an
+// unparseable addr is treated as safe (the check only fires on a real remote bind).
 func isLoopback(addr string) bool {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -182,7 +188,8 @@ func isLoopback(addr string) bool {
 	return ip == nil || ip.IsLoopback()
 }
 
-// Serve blocks while serving the console on cfg.Addr until ctx is canceled.
+// Serve blocks while serving the console; canceling ctx shuts down gracefully
+// and returns nil. With CertFile/KeyFile both set, the listener uses TLS.
 func Serve(ctx context.Context, cfg Config) error {
 	err := ValidateBind(cfg.Addr, cfg.BasicAuth)
 	if err != nil {
@@ -192,8 +199,8 @@ func Serve(ctx context.Context, cfg Config) error {
 	srv := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           New(cfg),
-		ReadHeaderTimeout: consoleReadHeaderTimeout,
-		IdleTimeout:       consoleIdleTimeout,
+		ReadHeaderTimeout: httpsrv.ReadHeaderTimeout,
+		IdleTimeout:       httpsrv.IdleTimeout,
 	}
 
 	if cfg.BasicAuth != nil {
@@ -220,8 +227,10 @@ func Serve(ctx context.Context, cfg Config) error {
 	}
 }
 
+// shutdownTimeout bounds the graceful drain after ctx is canceled.
 const shutdownTimeout = 3 * time.Second
 
+// serveResult maps the expected clean-shutdown error to nil.
 func serveResult(err error) error {
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
@@ -230,6 +239,7 @@ func serveResult(err error) error {
 	return err
 }
 
+// peerView is one row of the topology table.
 type peerView struct {
 	ID           string  `json:"id"`
 	Addr         string  `json:"addr"`
@@ -251,7 +261,7 @@ type peerView struct {
 	LastSeen     string  `json:"last_seen"`
 }
 
-// pageData feeds the dashboard template and doubles as the /api/state body.
+// pageData feeds the dashboard template; it doubles as the /api/state body.
 type pageData struct {
 	Self      tunnelfb.NodeStateInfo `json:"self"`
 	SelfAddr  string                 `json:"self_addr"`
@@ -265,6 +275,7 @@ type pageData struct {
 	Routing   []router.RoutingRule   `json:"routing_rules"`
 }
 
+// eventsLimit caps how many routing-history rows the console reads.
 const eventsLimit = 50
 
 func pageState(ctx context.Context, cfg Config) pageData {
@@ -323,6 +334,7 @@ func pageState(ctx context.Context, cfg Config) pageData {
 	return data
 }
 
+// selfAddr reads the local advertised address; empty when no supplier is wired.
 func selfAddr(cfg Config) string {
 	if cfg.SelfAddr == nil {
 		return ""
@@ -331,6 +343,7 @@ func selfAddr(cfg Config) string {
 	return cfg.SelfAddr()
 }
 
+// aggregate merges the local registry with every alive peer's models.
 func aggregate(cfg Config) []tunnelfb.ModelEntry {
 	var (
 		self  []tunnelfb.ModelEntry
@@ -356,6 +369,8 @@ func peerViews(table *membership.Table, now time.Time) []peerView {
 	alive := table.Alive(now)
 	dead := table.Dead(now)
 
+	// The upper bound is the peer count — sized once so the two merge passes
+	// below never reallocate.
 	out := make([]peerView, 0, len(alive)+len(dead))
 
 	appendAll := func(peers []membership.Peer, alive bool) {
@@ -427,6 +442,7 @@ func renderPage(ctx context.Context, w http.ResponseWriter, page *template.Templ
 	}
 }
 
+// handleSetting applies POSTed key+value as this node's write.
 func handleSetting(w http.ResponseWriter, r *http.Request, cfg Config) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -525,10 +541,14 @@ func handleShare(w http.ResponseWriter, r *http.Request, cfg Config) {
 	redirectHome(w, r)
 }
 
+// errRoutingIndex marks a bad row index in a routing-table mutation.
 var errRoutingIndex = errors.New("invalid routing row index")
 
+// errUnknownRoutingAction is returned for a routing edit with no known action.
 var errUnknownRoutingAction = errors.New("unknown action")
 
+// handleRouting applies a row-level mutation (add/edit/delete) and persists
+// the full resulting set through the runtime (console is transport-only).
 func handleRouting(w http.ResponseWriter, r *http.Request, cfg Config) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -577,6 +597,8 @@ func redirectHome(w http.ResponseWriter, _ *http.Request) {
 	redirectTo(w, "/")
 }
 
+// mutateRoutingRules applies a row mutation (add/edit/delete) to a copy of the
+// rules; edit/delete target the row at index (unused for add).
 func mutateRoutingRules(
 	action string,
 	rules []router.RoutingRule,
@@ -607,6 +629,7 @@ func mutateRoutingRules(
 	}
 }
 
+// routingIndex parses a 0-based row index and rejects out-of-range values.
 func routingIndex(raw string, n int) (int, error) {
 	idx, err := strconv.Atoi(raw)
 	if err != nil {
@@ -620,6 +643,7 @@ func routingIndex(raw string, n int) (int, error) {
 	return idx, nil
 }
 
+// parseBool accepts the usual truthy spellings for form fields.
 func parseBool(raw string) (bool, error) {
 	parsed, err := strconv.ParseBool(raw)
 	if err != nil {

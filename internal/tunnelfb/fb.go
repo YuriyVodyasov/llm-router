@@ -11,8 +11,8 @@ import (
 	"github.com/YuriyVodyasov/llm-router/internal/gen/tunnel"
 )
 
-// builderPool reuses FlatBuffers builders across calls; Reset frees internal
-// buffer for alloc-free reuse.
+// builderPool reuses FlatBuffers builders across calls to avoid per-request
+// allocations; Reset() truncates internal state for alloc-free reuse.
 //
 //nolint:gochecknoglobals // package-level pool shared across all callers
 var builderPool = sync.Pool{
@@ -26,16 +26,16 @@ func getBuilder() *flatbuffers.Builder {
 	return builderPool.Get().(*flatbuffers.Builder)
 }
 
-// String-vector layout for the generated headers-vector accessors:
+// String-vector layout used by the generated headers-vector accessors:
 // single-byte elements on 4-byte alignment.
 const (
 	vecElemSize  = 1
 	vecElemAlign = 4
 )
 
-// BuildHTTPRequest serializes an HTTP request head into a FlatBuffers Message.
-// The body is not part of the frame: it streams as StreamChunk(direction=0)
-// frames until is_final.
+// BuildHTTPRequest serializes an incoming HTTP request head into a FlatBuffers
+// Message. The body streams separately as StreamChunk(direction=0) frames
+// until is_final.
 func BuildHTTPRequest(id uint64, r *http.Request, isWS bool) []byte {
 	builder := getBuilder()
 	builder.Reset()
@@ -58,12 +58,18 @@ func BuildHTTPRequest(id uint64, r *http.Request, isWS bool) []byte {
 	return finishMessage(builder, tunnel.PayloadHttpRequest, req)
 }
 
-// LoadInfo is egress-side load piggybacked on response frames; the zero
-// value means "not reported".
+// LoadInfo is egress-side load piggybacked on response frames
+// (docs/architecture.md). Zero value means "not reported".
 type LoadInfo struct {
 	Percent  uint8
 	Inflight uint32
 	Queue    uint32
+}
+
+// ZeroLoadInfo is the "not reported" reading — the zero value of LoadInfo,
+// as a named helper so call sites read as intent.
+func ZeroLoadInfo() LoadInfo {
+	return LoadInfo{Percent: 0, Inflight: 0, Queue: 0}
 }
 
 // BuildHTTPResponse serializes status + headers (+ optional small body) and
@@ -104,8 +110,9 @@ func BuildHTTPResponse(id uint64, status int, hdr http.Header, body []byte, isFi
 	return finishMessage(builder, tunnel.PayloadHttpResponse, resp)
 }
 
-// BuildStreamChunk builds a data chunk (body streaming / WS frames); a zero
-// LoadInfo decodes as "not reported".
+// BuildStreamChunk builds a data chunk (used for HTTP body streaming and WS
+// frames). The zero LoadInfo on non-final (or non-egress) chunks decodes as
+// "not reported".
 func BuildStreamChunk(id uint64, data []byte, isFinal bool, direction byte, load LoadInfo) []byte {
 	builder := getBuilder()
 	builder.Reset()
@@ -134,8 +141,14 @@ func BuildStreamChunk(id uint64, data []byte, isFinal bool, direction byte, load
 	return finishMessage(builder, tunnel.PayloadStreamChunk, chunk)
 }
 
+// ClientChunk builds a client→server body chunk (direction=0, zero LoadInfo).
+// The ingress side never piggybacks load telemetry on request-body chunks.
+func ClientChunk(id uint64, data []byte, isFinal bool) []byte {
+	return BuildStreamChunk(id, data, isFinal, DirectionClientToServer, ZeroLoadInfo())
+}
+
 // StreamChunkLoadOf reads the piggybacked load fields from a decoded
-// StreamChunk; absent fields decode as zero.
+// StreamChunk; absent fields decode as zero ("not reported").
 func StreamChunkLoadOf(chunk *tunnel.StreamChunk) LoadInfo {
 	return LoadInfo{
 		Percent:  chunk.LoadPercent(),
@@ -144,6 +157,7 @@ func StreamChunkLoadOf(chunk *tunnel.StreamChunk) LoadInfo {
 	}
 }
 
+// ParseMessage returns the root Message table.
 func ParseMessage(buf []byte) *tunnel.Message {
 	return tunnel.GetRootAsMessage(buf, 0)
 }
@@ -154,8 +168,8 @@ type ModelEntry struct {
 	Size uint64 `json:"size"`
 }
 
-// SettingEntry is one replicated cluster setting; receivers merge it into
-// their local DB last-writer-wins.
+// SettingEntry is one replicated cluster setting carried in NodeState;
+// receivers merge it into their local DB last-writer-wins.
 type SettingEntry struct {
 	Key       string `json:"key"`
 	Value     string `json:"value"`
@@ -165,7 +179,7 @@ type SettingEntry struct {
 }
 
 // NodeStateInfo carries a node's identity, capacity, availability and load
-// for control-plane exchange.
+// for control-plane exchange (see docs/architecture.md).
 type NodeStateInfo struct {
 	ID         string `json:"id"`
 	Generation uint64 `json:"generation"`
@@ -196,6 +210,7 @@ type NodeStateInfo struct {
 	VRAMUsedMB     uint64 `json:"vram_used_mb"`
 }
 
+// BuildNodeState serializes a cluster NodeState announcement.
 func BuildNodeState(state NodeStateInfo) []byte {
 	builder := getBuilder()
 	builder.Reset()
@@ -238,6 +253,7 @@ func BuildNodeState(state NodeStateInfo) []byte {
 	return finishMessage(builder, tunnel.PayloadNodeState, stateOff)
 }
 
+// buildModelsVector serializes entries into a [ModelInfo] vector.
 func buildModelsVector(builder *flatbuffers.Builder, models []ModelEntry) flatbuffers.UOffsetT {
 	offsets := make([]flatbuffers.UOffsetT, 0, len(models))
 
@@ -254,6 +270,7 @@ func buildModelsVector(builder *flatbuffers.Builder, models []ModelEntry) flatbu
 	return finishOffsetsVector(builder, offsets)
 }
 
+// buildSettingsVector serializes entries into a [SettingEntry] vector.
 func buildSettingsVector(builder *flatbuffers.Builder, settings []SettingEntry) flatbuffers.UOffsetT {
 	offsets := make([]flatbuffers.UOffsetT, 0, len(settings))
 
@@ -275,8 +292,8 @@ func buildSettingsVector(builder *flatbuffers.Builder, settings []SettingEntry) 
 	return finishOffsetsVector(builder, offsets)
 }
 
-// finishOffsetsVector appends offsets back-to-front: FlatBuffers vectors are
-// built in reverse, hence the reverse walk.
+// finishOffsetsVector appends table offsets back-to-front: FlatBuffers
+// vectors are built in reverse.
 func finishOffsetsVector(builder *flatbuffers.Builder, offsets []flatbuffers.UOffsetT) flatbuffers.UOffsetT {
 	builder.StartVector(len(offsets), vecElemSize, vecElemAlign)
 
@@ -287,8 +304,8 @@ func finishOffsetsVector(builder *flatbuffers.Builder, offsets []flatbuffers.UOf
 	return builder.EndVector(len(offsets))
 }
 
-// ParseNodeState decodes a NodeState frame; ok is false when the payload is
-// not a NodeState or lacks its table.
+// ParseNodeState decodes a NodeState message frame; ok is false when the
+// payload is not a NodeState or lacks its table.
 func ParseNodeState(frame []byte) (*tunnel.NodeState, bool) {
 	return NodeStatePayloadOf(ParseMessage(frame))
 }
@@ -311,6 +328,61 @@ func NodeStatePayloadOf(msg *tunnel.Message) (*tunnel.NodeState, bool) {
 	return state, true
 }
 
+// HTTPRequestPayloadOf extracts the HttpRequest table from a Message already
+// demultiplexed by payload type.
+func HTTPRequestPayloadOf(msg *tunnel.Message) (*tunnel.HttpRequest, bool) {
+	if msg.PayloadType() != tunnel.PayloadHttpRequest {
+		return nil, false
+	}
+
+	table := &flatbuffers.Table{}
+	if !msg.Payload(table) {
+		return nil, false
+	}
+
+	req := new(tunnel.HttpRequest)
+	req.Init(table.Bytes, table.Pos)
+
+	return req, true
+}
+
+// StreamChunkPayloadOf extracts the StreamChunk table from a Message already
+// demultiplexed by payload type.
+func StreamChunkPayloadOf(msg *tunnel.Message) (*tunnel.StreamChunk, bool) {
+	if msg.PayloadType() != tunnel.PayloadStreamChunk {
+		return nil, false
+	}
+
+	table := &flatbuffers.Table{}
+	if !msg.Payload(table) {
+		return nil, false
+	}
+
+	chunk := new(tunnel.StreamChunk)
+	chunk.Init(table.Bytes, table.Pos)
+
+	return chunk, true
+}
+
+// HTTPResponsePayloadOf extracts the HttpResponse table from a Message already
+// demultiplexed by payload type.
+func HTTPResponsePayloadOf(msg *tunnel.Message) (*tunnel.HttpResponse, bool) {
+	if msg.PayloadType() != tunnel.PayloadHttpResponse {
+		return nil, false
+	}
+
+	table := &flatbuffers.Table{}
+	if !msg.Payload(table) {
+		return nil, false
+	}
+
+	resp := new(tunnel.HttpResponse)
+	resp.Init(table.Bytes, table.Pos)
+
+	return resp, true
+}
+
+// NodeStateInfoOf copies generated-table accessors into a plain struct.
 func NodeStateInfoOf(state *tunnel.NodeState) NodeStateInfo {
 	models := make([]ModelEntry, 0, state.ModelsLength())
 
@@ -368,6 +440,7 @@ func NodeStateInfoOf(state *tunnel.NodeState) NodeStateInfo {
 	}
 }
 
+// buildHeadersVector serializes an http.Header into a [Header] vector.
 func buildHeadersVector(builder *flatbuffers.Builder, hdr http.Header) flatbuffers.UOffsetT {
 	totalVals := 0
 	for _, vals := range hdr {
@@ -399,10 +472,14 @@ func finishMessage(builder *flatbuffers.Builder, payloadType tunnel.Payload, pay
 
 	msg := tunnel.MessageEnd(builder)
 
-	builder.Finish(msg)
+	// FinishMessageBuffer stamps the "TUNL" file identifier (file_identifier
+	// in schema/tunnel.fbs) at the end of every frame. Readers use
+	// GetRootAsMessage, which ignores the magic, so old and new nodes parse
+	// each other (ADR-004).
+	tunnel.FinishMessageBuffer(builder, msg)
 
 	// Copy before returning the builder to the pool: FinishedBytes() is a
-	// reference into its internal buffer, which Reset() reuses.
+	// reference into the builder's internal buffer which Reset() reuses.
 	finished := builder.FinishedBytes()
 	result := make([]byte, len(finished))
 	copy(result, finished)

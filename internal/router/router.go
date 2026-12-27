@@ -1,5 +1,6 @@
 // Package router decides where a client request goes: to a remote cluster
-// peer over QUIC or to the local Ollama. Cluster first, local only as failover.
+// peer over QUIC or to the local Ollama. Cluster first, local only as
+// failover (docs/architecture.md).
 package router
 
 import (
@@ -28,9 +29,8 @@ type Request struct {
 	HasModel bool
 
 	// NumCtx is the request's best-effort context length (top-level
-	// "options.num_ctx"). Unset (HasNumCtx=false) when the client did not
-	// request one or the value was not a JSON integer. Carried for future
-	// VRAM-fit routing; routing today keys only on Model.
+	// "options.num_ctx"). Unset when the client did not request one. Carried
+	// for future VRAM-fit routing; routing today keys only on Model.
 	NumCtx    int64
 	HasNumCtx bool
 }
@@ -102,23 +102,18 @@ func isRoutablePath(path string) bool {
 type ScanStatus uint8
 
 const (
-	// ScanComplete means the top-level object was fully scanned from the
-	// prefix: a missing model is authoritative, i.e. the request is
-	// unroutable. Method/path shortcuts also decode as complete.
+	// ScanComplete: the top-level object was fully scanned from the prefix —
+	// a missing model is authoritative (the request is unroutable).
 	ScanComplete ScanStatus = iota
-	// ScanTruncated means the prefix ended inside the JSON. The caller may
-	// buffer more bytes and re-probe: the model might still be ahead. It also
-	// covers empty or malformed prefixes, which the upstream Ollama rejects
-	// anyway when they cannot be resolved.
+	// ScanTruncated: the prefix ended inside the JSON (or was empty/malformed);
+	// the caller may buffer more bytes and re-probe.
 	ScanTruncated
 )
 
 // ProbeRequest extracts routing metadata from a bounded prefix of the request
-// body without requiring the whole body (streaming plan, TODO.md «>16 МиБ»).
-// The caller owns the buffering: read up to probeCap bytes, probe, and only
-// re-probe when ScanTruncated with a longer (concatenated) prefix. The token
-// walk consumes at most the prefix; memory is bounded by probeCap, not the
-// body size.
+// body (streaming plan). The caller owns the buffering: read up to probeCap
+// bytes, probe, and only re-probe when ScanTruncated with a longer prefix.
+// Memory is bounded by probeCap, not the body size.
 func ProbeRequest(method, path string, prefix []byte) (Request, ScanStatus) {
 	if method != http.MethodPost || !isRoutablePath(path) {
 		var unroutable Request
@@ -159,9 +154,8 @@ type scanOutcome struct {
 
 // probeJSON walks the top-level object of prefix for "model" and
 // "options.num_ctx" without materializing the full JSON into Go values. It
-// stops at the first decode error (truncation or malformed input) or at the
-// closing brace; a walk that never saw the brace reports complete=false so the
-// caller knows the prefix was cut.
+// stops at the first decode error or at the closing brace; a walk that never
+// saw the brace reports complete=false.
 func probeJSON(prefix []byte) scanOutcome { //nolint:cyclop,funlen,gocognit // token-walk with two captured fields
 	var out scanOutcome
 
@@ -275,9 +269,7 @@ func scanOptions(dec *json.Decoder, out *scanOutcome) error { //nolint:cyclop //
 }
 
 // ParseRequest extracts routing metadata from a fully buffered request body.
-// It is the pre-streaming entry point (the transport still buffers the whole
-// body today); streaming callers use ProbeRequest on a bounded prefix and
-// re-probe on ScanTruncated.
+// Streaming callers use ProbeRequest on a bounded prefix instead.
 func ParseRequest(method, path string, body []byte) Request {
 	req, _ := ProbeRequest(method, path, body)
 
@@ -301,9 +293,8 @@ func skipJSONValue(dec *json.Decoder) error {
 }
 
 // skipDelimited consumes tokens until the matching closing delimiter of open.
-// Objects alternate key/value so each key is followed by a skipped value;
-// array elements are walked by their own container where nested, because a
-// linear scan cannot tell an inner close from ours.
+// Objects alternate key/value; nested arrays/objects are walked recursively
+// so an inner close is not mistaken for ours.
 func skipDelimited(dec *json.Decoder, open json.Delim) error {
 	closing := opposite(open)
 
@@ -347,16 +338,11 @@ func opposite(open json.Delim) json.Delim {
 	return ']'
 }
 
-// Decide picks the destination.
-//
-// Priority:
-//  1. alive peers advertising the model and not busy → best scored;
-//  2. else if this node has the model → local (no point dialing a peer that
-//     would 404);
-//  3. else any alive known-state peer → least loaded (the remote produces
-//     the authoritative Ollama-format error);
-//  4. else if peers exist but every known one is busy → reject with 503;
-//  5. else (no peers at all) → local.
+// Decide picks the destination. Priority: alive peers advertising the
+// model and not busy → best scored; else if this node has the model →
+// local (a peer would 404); else any alive known-state peer → least loaded
+// (the remote produces the authoritative Ollama-format error); else if
+// peers exist but every known one is busy → reject with 503; else → local.
 func Decide(peers []membership.Peer, self SelfView, req Request, _ time.Time) Decision {
 	if !req.HasModel {
 		return local("no-model")
@@ -530,8 +516,7 @@ func countCandidates(peers []membership.Peer, model string) (int, int) {
 // a tie so measured peers are preferred over blind picks.
 const rttUnknown = 0
 
-// betterRTT reports whether one round-trip measurement beats another for
-// routing purposes: lower known value wins, a measurement beats an unknown,
+// betterRTT: lower known value wins, a measurement beats an unknown,
 // two unknowns are equal.
 func betterRTT(candidateMS, incumbentMS uint32) bool {
 	switch {
@@ -546,9 +531,8 @@ func betterRTT(candidateMS, incumbentMS uint32) bool {
 	}
 }
 
-// beats reports whether cand wins over incumbent under the routing order:
-// least loaded first, then most free VRAM, then lowest measured RTT (a real
-// measurement beats an unknown), then stable ID order for determinism.
+// beats: least loaded first, then most free VRAM, then lowest measured RTT
+// (a real measurement beats an unknown), then stable ID order for determinism.
 func beats(cand, incumbent candidate) bool {
 	if cand.load != incumbent.load {
 		return cand.load < incumbent.load

@@ -1,4 +1,4 @@
-package main
+package app
 
 import (
 	"context"
@@ -12,19 +12,10 @@ import (
 	"github.com/YuriyVodyasov/llm-router/internal/ingress"
 )
 
-// testRoleFlags builds the nodeFlags startRoles reads. Unrelated fields stay
-// nil (the role builders never touch them); the fakes ignore cfg, so the
-// dereferenced string/bool fields only need to be non-nil.
+// testRoleFlags builds the nodeFlags startRoles reads. The fakes ignore cfg,
+// so the other fields stay nil.
 func testRoleFlags(noEgress, noIngress bool) *nodeFlags {
-	f := &nodeFlags{
-		listen:     new(string),
-		ollamaURL:  new(string),
-		serverCert: new(string),
-		serverKey:  new(string),
-		ca:         new(string),
-		qlog:       new(bool),
-		allow0RTT:  new(bool),
-	}
+	f := &nodeFlags{}
 	f.noEgress = &noEgress
 	f.noIngress = &noIngress
 
@@ -77,7 +68,8 @@ func TestStartRoles(t *testing.T) {
 				ctx,
 				testRoleFlags(tt.noEgress, tt.noIngress),
 				ingress.Config{},
-				nil, roleErrCh, nil, gatewaySetup{},
+				egress.Config{},
+				roleErrCh,
 				runner,
 			)
 
@@ -88,7 +80,7 @@ func TestStartRoles(t *testing.T) {
 			// Drain exactly the roles that started; each reports one error.
 			for range tt.wantStarted {
 				select {
-				case <-roleErrCh:
+				case <-roleErrCh: //nolint:errcheck // the drain is what matters; the error itself is not asserted
 				case <-time.After(2 * time.Second):
 					t.Fatal("role did not report its exit")
 				}

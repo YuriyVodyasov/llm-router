@@ -1,5 +1,5 @@
-// Package ollama is a thin HTTP client for the local Ollama registry API
-// (/api/tags, /api/ps), the single owner of registry fetching.
+// Package ollama is a thin HTTP client for the local Ollama registry API (/api/tags). It is the single owner of
+// model-registry fetching so the control plane and any future consumer share one implementation.
 package ollama
 
 import (
@@ -14,12 +14,14 @@ import (
 	"github.com/YuriyVodyasov/llm-router/internal/tunnelfb"
 )
 
-// tagsTimeout bounds a /api/tags and /api/ps read; a hung upstream must not
-// block the periodic refresh loop.
+// tagsTimeout bounds a /api/tags and /api/ps read; Ollama answers instantly, so a hung upstream must not block the
+// periodic refresh loop.
 const tagsTimeout = 5 * time.Second
 
+// errBadTagsStatus marks a non-200 answer from Ollama /api/tags.
 var errBadTagsStatus = errors.New("unexpected status")
 
+// ollamaTagsResponse mirrors the subset of GET /api/tags we consume.
 type ollamaTagsResponse struct {
 	Models []struct {
 		Name string `json:"name"`
@@ -27,14 +29,16 @@ type ollamaTagsResponse struct {
 	} `json:"models"`
 }
 
-// Process is one entry of GET /api/ps: a model kept resident in VRAM.
-// ExpiryAt is the keep-alive deadline (monotonic seconds since epoch).
+// Process mirrors one entry of GET /api/ps: a model kept resident in VRAM by Ollama. ExpiryAt is the keep-alive
+// deadline (monotonic seconds since epoch); SizeVRAM is the resident footprint. A model with a future ExpiryAt is one
+// the user is actively using.
 type Process struct {
 	Name     string
 	SizeVRAM uint64
 	ExpiryAt int64
 }
 
+// ollamaPSResponse mirrors the subset of GET /api/ps we consume.
 type ollamaPSResponse struct {
 	Processes []struct {
 		Name     string `json:"name"`
@@ -43,9 +47,9 @@ type ollamaPSResponse struct {
 	} `json:"processes"`
 }
 
-// Models reads the model registry from an Ollama base URL's /api/tags; a
-// non-200 status or undecodable body is an error, an empty registry is a valid
-// empty result. A trailing slash on baseURL is tolerated.
+// Models reads the model registry from an Ollama base URL's /api/tags and returns the (name, size) pairs. A non-200
+// status or undecodable body is an error; an empty registry is a valid, empty result. A trailing slash on baseURL is
+// tolerated.
 func Models(ctx context.Context, baseURL string) ([]tunnelfb.ModelEntry, error) {
 	tagsURL := strings.TrimSuffix(baseURL, "/") + "/api/tags"
 
@@ -81,9 +85,8 @@ func Models(ctx context.Context, baseURL string) ([]tunnelfb.ModelEntry, error) 
 	return models, nil
 }
 
-// Processes reads the models Ollama keeps resident in VRAM from /api/ps; a
-// non-200 status or undecodable body is an error, no loaded models is a valid
-// empty result. A trailing slash on baseURL is tolerated.
+// Processes reads the list of models Ollama is keeping resident in VRAM from /api/ps. A non-200 status or undecodable
+// body is an error; no loaded models is a valid, empty result. A trailing slash on baseURL is tolerated.
 func Processes(ctx context.Context, baseURL string) ([]Process, error) {
 	psURL := strings.TrimSuffix(baseURL, "/") + "/api/ps"
 

@@ -1,15 +1,8 @@
 // Package occupied decides whether this node is "occupied" by its user and
-// should be skipped by cluster routing (docs/architecture.md).
-//
-// Two layers:
-//   - auto heuristic: a sliding average of CPU utilization above the
-//     threshold for Sustain continuously engages occupation; staying below
-//     for ReleaseGap releases it (hysteresis);
-//   - manual toggle: overrides the auto layer until cleared; survives
-//     restarts through the settings table.
-//
-// Utilization is read through a Source; the CPU source is the only one today
-// (gopsutil has no cross-platform GPU reader), so the auto layer runs on CPU.
+// should be skipped by cluster routing (docs/architecture.md). Two layers:
+// the auto heuristic (sliding average above threshold for Sustain engages,
+// ReleaseGap releases — hysteresis) and the manual toggle (overrides auto,
+// persisted in settings). Utilization is read through a Source.
 package occupied
 
 import (
@@ -17,6 +10,7 @@ import (
 	"time"
 )
 
+// Defaults per docs/architecture.md (release hysteresis is not fixed there).
 const (
 	DefaultWindow    = 30 * time.Second
 	DefaultThreshold = 70.0
@@ -87,7 +81,10 @@ type Detector struct {
 
 	cfg Config
 
-	// Ring buffer; sum is the running sum so the window average is O(1).
+	// Ring buffer of utilization samples. cap() is fixed at cfg.sampleCap();
+	// the newest sample sits at (head-1) mod cap and the oldest at
+	// (head-count) mod cap. sum is the running sum over the valid samples so
+	// the window average is O(1).
 	samples []sample
 	head    int
 	count   int
@@ -143,7 +140,7 @@ func (d *Detector) Occupied() bool {
 	return d.engaged
 }
 
-// Status reports the effective state and whether a manual override is set.
+// Status reports both the effective state and whether a manual override is set.
 type Status struct {
 	Occupied bool `json:"occupied"`
 	Manual   bool `json:"manual"`
@@ -158,8 +155,8 @@ func (d *Detector) Status() Status {
 	return Status{Occupied: d.effectiveLocked(), Manual: manual}
 }
 
-// Observe feeds one utilization sample (percent 0..100) and advances the state
-// machine; it returns the effective state after the update.
+// Observe feeds one utilization sample (percent 0..100) and advances the
+// state machine. Returns the effective state after the update.
 func (d *Detector) Observe(value float64, now time.Time) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -183,6 +180,7 @@ func (d *Detector) Observe(value float64, now time.Time) bool {
 	return d.effectiveLocked()
 }
 
+// effectiveLocked reports manual-over-auto without re-locking.
 func (d *Detector) effectiveLocked() bool {
 	if d.manual != nil {
 		return *d.manual
@@ -191,7 +189,7 @@ func (d *Detector) effectiveLocked() bool {
 	return d.engaged
 }
 
-// computeEngagedLocked applies the sustain/release hysteresis of the auto layer.
+// computeEngagedLocked applies sustain/release hysteresis to the auto layer.
 func (d *Detector) computeEngagedLocked(now time.Time) bool {
 	if !d.aboveSince.IsZero() && now.Sub(d.aboveSince) >= d.cfg.sustain() {
 		return true
@@ -204,6 +202,9 @@ func (d *Detector) computeEngagedLocked(now time.Time) bool {
 	return d.engaged
 }
 
+// pruneLocked drops samples that fell out of the window, subtracting each
+// from the running sum. Sampling is monotonic, so only the front of the ring
+// can be stale.
 func (d *Detector) pruneLocked(now time.Time) {
 	cutoff := now.Add(-d.cfg.window())
 
@@ -218,6 +219,7 @@ func (d *Detector) pruneLocked(now time.Time) {
 	}
 }
 
+// pushLocked appends one sample, evicting the oldest when the ring is full.
 func (d *Detector) pushLocked(sample sample) {
 	if d.count == cap(d.samples) {
 		d.popOldestLocked()
@@ -229,16 +231,19 @@ func (d *Detector) pushLocked(sample sample) {
 	d.sum += sample.value
 }
 
+// popOldestLocked removes the oldest valid sample from the sum.
 func (d *Detector) popOldestLocked() {
 	oldest := d.oldestLocked()
 	d.count--
 	d.sum -= oldest.value
 }
 
+// oldestLocked returns the oldest valid sample.
 func (d *Detector) oldestLocked() sample {
 	return d.samples[(d.head-d.count+cap(d.samples))%cap(d.samples)]
 }
 
+// averageLocked reports the window average from the running sum.
 func (d *Detector) averageLocked() float64 {
 	if d.count == 0 {
 		return 0

@@ -5,57 +5,47 @@
 #   scripts/licenses.sh            Rewrite THIRD_PARTY_LICENSES in place.
 #   scripts/licenses.sh --verify   Fail if the committed file is stale.
 #
-# The module closure is derived from `go list -deps ./...` (non-test packages)
-# and covers every module linked into the final binary plus dev-tool
-# dependencies (e.g. golang.org/x/tools).  Test-only transitive deps
-# (testify, ginkgo, mock, ...) are intentionally excluded — they never
-# appear in a distributed artifact.
+# The module closure is the union of `go list -deps ./...` for every target
+# GOOS (linux, darwin, windows), so the committed file covers every platform
+# the node is built for — the Linux-only modules (prometheus/procfs,
+# tklauser/numcpus) and the platform-specific ones (ebitengine/purego,
+# go-ole, yusufpapurcu/wmi, go-isatty, go-strftime) all appear.  Test-only
+# transitive deps (testify, ginkgo, mock, ...) are intentionally excluded —
+# they never appear in a distributed artifact.
 #
 # Every module in the closure must contain at least one license-relevant file
 # (LICENSE, LICENCE, COPYING, NOTICE, UNLICENSE — any extension, at any depth
 # in its source tree, excluding testdata/ and *.go files).  If none is found
 # the script exits non-zero.
+#
+# Compatible with bash 3.2 (macOS default) — no associative arrays or mapfile.
 set -euo pipefail
+
+# Deterministic byte-wise sort everywhere below — locale-aware sort makes
+# the generated file differ across machines.
+export LC_ALL=C
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
 out="$repo/THIRD_PARTY_LICENSES"
 verify=0
 [ "${1:-}" = "--verify" ] && verify=1
 
-# Main module path is derived live so its name can never go stale: packages of
-# the main module are part of `go list -deps ./...` and must be excluded from
-# the third-party closure (its own LICENSE + scripts/* would otherwise leak in).
-main_module=$(go list -m -f '{{.Path}}')
-
 # ---------------------------------------------------------------------------
-# Module map: path → version, path → dir, built from the modules actually
-# present in the module cache (`go list -m all` also lists graph-only test
-# deps whose Dir is empty — those are irrelevant here).
-# ---------------------------------------------------------------------------
-declare -A mod_version mod_dir
-
-build_module_map() {
-	local line
-	while IFS='|' read -r path version dir; do
-		[ -n "$dir" ] || continue
-		mod_version["$path"]="$version"
-		mod_dir["$path"]="$dir"
-	done < <(go list -m -f '{{.Path}}|{{.Version}}|{{.Dir}}' all)
-}
-
-# ---------------------------------------------------------------------------
-# Runtime closure: unique module paths (excludes the main module).
+# Runtime closure: unique module paths across all target GOOS values
+# (excludes the main module).
 # ---------------------------------------------------------------------------
 closure_modules() {
-	go list -deps -f '{{if .Module}}{{.Module.Path}}{{end}}' ./... \
-		| grep -v '^$' \
-		| sort -u \
-		| grep -v "^${main_module}$"
+	local os
+	for os in linux darwin windows; do
+		GOOS=$os go list -deps -f '{{if .Module}}{{.Module.Path}}{{end}}' ./... \
+			| grep -v '^$' \
+			| grep -v '^github.com/YuriyVodyasov/llm-router$'
+	done | sort -u
 }
 
 # ---------------------------------------------------------------------------
 # Find every license-relevant file in a module directory (recursive).
-# Returns a sorted list of absolute paths.
+# Returns a sorted list of absolute paths, one per line.
 # ---------------------------------------------------------------------------
 find_license_files() {
 	local dir="$1"
@@ -75,11 +65,23 @@ find_license_files() {
 }
 
 # ---------------------------------------------------------------------------
+# Files that match the license pattern but are NOT licenses — logo/trademark
+# policies. Explicit module+path list; keep it auditable.
+# ----------------------------------------------------------------------------
+is_non_license_file() {
+	local mod="$1" relpath="$2"
+	case "$mod:$relpath" in
+		github.com/quic-go/quic-go:assets/LICENSE.md|modernc.org/memory:LICENSE-LOGO)
+			return 0 ;;
+	esac
+	return 1
+}
+
+# ---------------------------------------------------------------------------
 # Emit the full THIRD_PARTY_LICENSES content to stdout.
 # ---------------------------------------------------------------------------
 generate() {
-	local mod dir version relpath
-	local -a files
+	local mod line version dir relpath f
 
 	cat <<'HEADER'
 # THIRD_PARTY_LICENSES
@@ -89,20 +91,41 @@ generate() {
 # Run `make licenses` to regenerate.
 #
 # The project itself is MIT (see LICENSE).
+# The closure is the union of the linux/darwin/windows build graphs, so the
+# file covers every platform the node is built for.
+#
+# Embedded license text is indented so that its markdown headers cannot be
+# mistaken for this file's own module headers.
 HEADER
 
 	for mod in $(closure_modules); do
-		version="${mod_version[$mod]:-}"
-		dir="${mod_dir[$mod]:-}"
+		line=$(go list -m -f '{{.Version}}|{{.Dir}}' "$mod")
+		version="${line%%|*}"
+		dir="${line#*|}"
 
 		if [ -z "$dir" ]; then
 			echo "error: module not downloaded: $mod — run: go mod download" >&2
 			exit 1
 		fi
 
-		mapfile -t files < <(find_license_files "$dir")
+		if ! files=$(find_license_files "$dir"); then
+			echo "error: no license file found for $mod@$version in $dir" >&2
+			exit 1
+		fi
+		if [ -z "$files" ]; then
+			echo "error: no license file found for $mod@$version in $dir" >&2
+			exit 1
+		fi
 
-		if [ ${#files[@]} -eq 0 ]; then
+		# Drop non-license files (logo/trademark policies) that match the
+		# license pattern — they carry no license text.
+		filtered=$(printf '%s\n' "$files" | while IFS= read -r f; do
+			relpath="${f#"$dir"/}"
+			if ! is_non_license_file "$mod" "$relpath"; then
+				printf '%s\n' "$f"
+			fi
+		done)
+		if [ -z "$filtered" ]; then
 			echo "error: no license file found for $mod@$version in $dir" >&2
 			exit 1
 		fi
@@ -110,12 +133,14 @@ HEADER
 		echo ""
 		echo "## ${mod}@${version}"
 
-		for f in "${files[@]}"; do
+		printf '%s\n' "$filtered" | while IFS= read -r f; do
 			relpath="${f#"$dir"/}"
 			echo ""
 			echo "### $relpath"
 			echo ""
-			cat "$f"
+			# Indent embedded content so its markdown headers cannot be mistaken
+			# for this file's own module headers.
+			sed '/^$/!s/^/  /' "$f"
 		done
 	done
 }
@@ -125,7 +150,6 @@ HEADER
 # ---------------------------------------------------------------------------
 
 go mod download
-build_module_map
 
 if [ "$verify" -eq 1 ]; then
 	tmp=$(mktemp)

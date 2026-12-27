@@ -15,23 +15,16 @@ import (
 	"github.com/YuriyVodyasov/llm-router/internal/tunnelfb"
 )
 
-// StateSource returns this node's current state snapshot; the Generation
-// field of the returned info must be filled by the source.
+// StateSource returns this node's current state snapshot; the Generation field must be filled by the source.
 type StateSource func() tunnelfb.NodeStateInfo
 
 // ErrNoPeerState is returned when a sync reply carries no NodeState payload.
 var ErrNoPeerState = errors.New("peer sent no NodeState payload")
 
-// Syncer exchanges full node states over QUIC control streams.
-//
-// Protocol (symmetric, one stream per exchange): both sides send their
-// NodeState frame first; receiving the peer's frame completes the exchange.
-// The first frame on a QUIC stream determines its kind — NodeState means
-// control sync, HttpRequest means data plane (handled in egress/).
-//
-// Connections come from a shared quicx.ConnCache (the ingress data plane uses
-// it too): control and content streams to a peer ride a single QUIC
-// connection, and either side may Drop it to force a clean redial.
+// Syncer exchanges full node states over QUIC control streams. Both sides
+// send their NodeState frame first; the first frame on a stream determines
+// its kind (NodeState = control sync, HttpRequest = data plane). Connections
+// ride a shared quicx.ConnCache with the ingress data plane.
 type Syncer struct {
 	table *Table
 	conns *quicx.ConnCache
@@ -39,16 +32,17 @@ type Syncer struct {
 
 	// OnPeerState observes every peer state merged into the table, whatever
 	// the exchange direction (used e.g. to fold replicated settings into the
-	// local DB). Optional; assign it before the first exchange.
-	OnPeerState func(peerID, addr string, state tunnelfb.NodeStateInfo)
+	// local DB). The ctx is the exchange's context — bound its work with it
+	// (a per-op budget), never context.Background(). Optional.
+	OnPeerState func(ctx context.Context, peerID, addr string, state tunnelfb.NodeStateInfo)
 
-	// OnSelfCollision fires when an exchange partner claims OUR node id
-	// while not being us — the signature of a cloned node. Optional.
-	OnSelfCollision func(detail string)
+	// OnSelfCollision fires when an exchange partner claims OUR node id while
+	// not being us — the signature of a cloned node. The ctx is the exchange's
+	// context — same per-op-budget rule as OnPeerState. Optional.
+	OnSelfCollision func(ctx context.Context, detail string)
 }
 
-// NewSyncer wires the state-exchange protocol to a peer table and a shared
-// per-peer connection cache.
+// NewSyncer wires the state-exchange protocol to a peer table and a shared per-peer connection cache.
 func NewSyncer(table *Table, conns *quicx.ConnCache, self StateSource) *Syncer {
 	return &Syncer{ //nolint:exhaustruct_v5 // optional fields are assigned by the caller
 		table: table,
@@ -58,25 +52,27 @@ func NewSyncer(table *Table, conns *quicx.ConnCache, self StateSource) *Syncer {
 }
 
 // HandleIncoming processes the control part of an inbound stream after the
-// transport demultiplexed the first frame. It records the sender's state and
+// transport demultiplexed the first frame: it records the sender's state and
 // answers with our own, so one dial synchronizes both directions.
 func (s *Syncer) HandleIncoming(
-	_ context.Context,
+	ctx context.Context,
 	stream *quic.Stream,
 	senderID, addr string,
 	state *tunnelfb.NodeStateInfo,
 ) {
+	// Build our state once per exchange: it feeds both the twin-detection
+	// check and the reply frame.
+	own := s.self()
+
 	if senderID != "" && state != nil {
-		s.checkSelfCollision(senderID, addr, state.Hostname)
+		s.checkSelfCollision(ctx, senderID, addr, state.Hostname, own)
 
 		s.table.ApplyNodeState(senderID, addr, *state, state.Generation, time.Now())
 
 		if s.OnPeerState != nil {
-			s.OnPeerState(senderID, addr, *state)
+			s.OnPeerState(ctx, senderID, addr, *state)
 		}
 	}
-
-	own := s.self()
 
 	err := framing.WriteFrame(stream, tunnelfb.BuildNodeState(own))
 	if err != nil {
@@ -86,6 +82,11 @@ func (s *Syncer) HandleIncoming(
 
 // SyncWith dials (or reuses the shared cached connection to) a discovered
 // peer and runs the exchange. Returns the peer's generation as recorded locally.
+//
+// Control-plane errors never Drop the shared connection: control and data
+// streams multiplex one QUIC conn (see ConnCache), so dropping it here would
+// kill in-flight data-plane requests (P0-B). A dead conn is reaped by the
+// cache or the data plane on its own failures; the control plane reports the error.
 func (s *Syncer) SyncWith(ctx context.Context, peerAddr string) error {
 	conn, err := s.conns.Get(ctx, peerAddr)
 	if err != nil {
@@ -94,8 +95,6 @@ func (s *Syncer) SyncWith(ctx context.Context, peerAddr string) error {
 
 	stream, err := conn.OpenStreamSync(ctx)
 	if err != nil {
-		s.conns.Drop(peerAddr)
-
 		return fmt.Errorf("open control stream to %s: %w", peerAddr, err)
 	}
 
@@ -105,34 +104,28 @@ func (s *Syncer) SyncWith(ctx context.Context, peerAddr string) error {
 
 	writeErr := framing.WriteFrame(stream, tunnelfb.BuildNodeState(own))
 	if writeErr != nil {
-		s.conns.Drop(peerAddr)
-
 		return fmt.Errorf("send own state to %s: %w", peerAddr, writeErr)
 	}
 
 	frame, err := readPeerFrame(ctx, stream)
 	if err != nil {
-		s.conns.Drop(peerAddr)
-
 		return fmt.Errorf("read peer state from %s: %w", peerAddr, err)
 	}
 
 	state, ok := tunnelfb.ParseNodeState(frame)
 	if !ok || len(state.Id()) == 0 {
-		s.conns.Drop(peerAddr)
-
 		return ErrNoPeerState
 	}
 
 	peerID := string(state.Id())
 
-	s.checkSelfCollision(peerID, peerAddr, string(state.Hostname()))
+	s.checkSelfCollision(ctx, peerID, peerAddr, string(state.Hostname()), own)
 	info := tunnelfb.NodeStateInfoOf(state)
 
 	s.table.ApplyNodeState(peerID, peerAddr, info, state.Generation(), time.Now())
 
 	if s.OnPeerState != nil {
-		s.OnPeerState(peerID, peerAddr, info)
+		s.OnPeerState(ctx, peerID, peerAddr, info)
 	}
 
 	return nil
@@ -159,8 +152,8 @@ func readPeerFrame(ctx context.Context, stream *quic.Stream) ([]byte, error) {
 
 	select {
 	case <-ctx.Done():
-		// CancelRead unblocks the pending read; the goroutine returns on the
-		// buffered channel, so it never blocks after we bail.
+		// CancelRead unblocks the pending read; the goroutine returns on the buffered channel, so it never blocks after we
+		// bail.
 		stream.CancelRead(0)
 
 		return nil, fmt.Errorf("sync read canceled: %w", ctx.Err())
@@ -169,8 +162,7 @@ func readPeerFrame(ctx context.Context, stream *quic.Stream) ([]byte, error) {
 	}
 }
 
-// CloseAll tears down the shared cached peer connections; used on shutdown.
-// The ingress data plane closes the same cache, and CloseAll is idempotent.
+// CloseAll tears down the shared cached peer connections; used on shutdown. Idempotent.
 func (s *Syncer) CloseAll() {
 	s.conns.CloseAll()
 }
@@ -179,12 +171,12 @@ func (s *Syncer) CloseAll() {
 // our own id is a twin unless it is merely ourselves (self-dial or echoed
 // packet — same hostname arriving from a local address). Detection fires the
 // OnSelfCollision hook; the table keeps ignoring self-id entries either way.
-func (s *Syncer) checkSelfCollision(senderID, senderAddr, seenHostname string) {
+func (s *Syncer) checkSelfCollision(ctx context.Context, senderID, senderAddr, seenHostname string,
+	own tunnelfb.NodeStateInfo) {
 	if s.OnSelfCollision == nil || senderID == "" {
 		return
 	}
 
-	own := s.self()
 	if senderID != own.ID {
 		return
 	}
@@ -193,7 +185,7 @@ func (s *Syncer) checkSelfCollision(senderID, senderAddr, seenHostname string) {
 		return // our own echo / self-dial, not a twin
 	}
 
-	s.OnSelfCollision(fmt.Sprintf(
+	s.OnSelfCollision(ctx, fmt.Sprintf(
 		"our node id answered by %s (their hostname %q, ours %q)",
 		senderAddr, seenHostname, own.Hostname))
 }

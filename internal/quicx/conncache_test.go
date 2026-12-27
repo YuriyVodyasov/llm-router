@@ -12,13 +12,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// stubConn satisfies Connection for tests that only store, never use,
+// stubConn satisfies Conn for tests that only store, never use,
 // the connection; CloseWithError is overridden so Drop/CloseAll on fakes
 // never reaches the nil embedded connection. cancel simulates the connection
 // dying on its own (QUIC idle timeout, peer restart), which the cache's reap
 // must observe and purge from the map.
 type stubConn struct {
-	Connection
+	Conn
 
 	ctx context.Context //nolint:containedctx // test fake: ctx simulates the connection dying
 
@@ -37,8 +37,8 @@ func (s *stubConn) CloseWithError(quic.ApplicationErrorCode, string) error { ret
 func (s *stubConn) Context() context.Context { return s.ctx }
 
 // dialFuncHanging blocks until ctx dies, then returns ctx.Err().
-func dialFuncHanging(dials *atomic.Int32) func(ctx context.Context, addr string) (Connection, error) {
-	return func(ctx context.Context, _ string) (Connection, error) {
+func dialFuncHanging(dials *atomic.Int32) func(ctx context.Context, addr string) (Conn, error) {
+	return func(ctx context.Context, _ string) (Conn, error) {
 		dials.Add(1)
 
 		<-ctx.Done()
@@ -53,13 +53,13 @@ func dialFuncHanging(dials *atomic.Int32) func(ctx context.Context, addr string)
 func TestGetWaiterRetriesAfterInitiatorCanceled(t *testing.T) {
 	cache := &ConnCache{
 		mu:      sync.Mutex{},
-		conns:   make(map[string]Connection),
+		conns:   make(map[string]Conn),
 		pending: make(map[string]*dialCall),
 	}
 
 	var dials atomic.Int32
 
-	cache.dial = func(ctx context.Context, _ string) (Connection, error) {
+	cache.dial = func(ctx context.Context, _ string) (Conn, error) {
 		if dials.Add(1) == 1 {
 			<-ctx.Done() // hang until the initiator's request dies
 
@@ -72,7 +72,7 @@ func TestGetWaiterRetriesAfterInitiatorCanceled(t *testing.T) {
 	initiatorCtx, cancelInitiator := context.WithCancel(context.Background())
 
 	type outcome struct {
-		conn Connection
+		conn Conn
 		err  error
 	}
 
@@ -114,7 +114,7 @@ func TestGetWaiterRetriesAfterInitiatorCanceled(t *testing.T) {
 func TestGetNoRetryWhenCallerOwnCtxDead(t *testing.T) {
 	cache := &ConnCache{
 		mu:      sync.Mutex{},
-		conns:   make(map[string]Connection),
+		conns:   make(map[string]Conn),
 		pending: make(map[string]*dialCall),
 	}
 
@@ -151,13 +151,13 @@ func TestGetNoRetryWhenCallerOwnCtxDead(t *testing.T) {
 func TestLenReflectsCacheState(t *testing.T) {
 	cache := &ConnCache{
 		mu:      sync.Mutex{},
-		conns:   make(map[string]Connection),
+		conns:   make(map[string]Conn),
 		pending: make(map[string]*dialCall),
 	}
 
 	var dials atomic.Int32
 
-	cache.dial = func(_ context.Context, _ string) (Connection, error) {
+	cache.dial = func(_ context.Context, _ string) (Conn, error) {
 		dials.Add(1)
 
 		return newStubConn(), nil
@@ -188,14 +188,14 @@ func TestLenReflectsCacheState(t *testing.T) {
 func TestClosedConnectionLeavesCache(t *testing.T) {
 	cache := &ConnCache{
 		mu:      sync.Mutex{},
-		conns:   make(map[string]Connection),
+		conns:   make(map[string]Conn),
 		pending: make(map[string]*dialCall),
 	}
 
 	var conn *stubConn
 	var dials atomic.Int32
 
-	cache.dial = func(_ context.Context, _ string) (Connection, error) {
+	cache.dial = func(_ context.Context, _ string) (Conn, error) {
 		dials.Add(1)
 
 		c := newStubConn()

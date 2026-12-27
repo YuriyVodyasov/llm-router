@@ -10,6 +10,8 @@
 #    /usr/bin/llm-router
 #    /lib/systemd/system/llm-router.service
 #    /etc/default/llm-router          (operator-edited config template)
+#    /usr/share/doc/llm-router/copyright  (MIT LICENSE)
+#    /usr/share/doc/llm-router/THIRD_PARTY_LICENSES
 # postinst creates /etc/llm-router (certs/secrets dir).
 #
 # The .deb is root-owned. Non-root builds run their staging under fakeroot so
@@ -82,6 +84,9 @@ install "${own[@]}" -D -m 0644 "$repo/packaging/llm-router.conf" \
 [ -f "$repo/LICENSE" ] &&
 	install "${own[@]}" -D -m 0644 "$repo/LICENSE" \
 					"$root/usr/share/doc/$pkg/copyright"
+[ -f "$repo/THIRD_PARTY_LICENSES" ] &&
+	install "${own[@]}" -D -m 0644 "$repo/THIRD_PARTY_LICENSES" \
+					"$root/usr/share/doc/$pkg/THIRD_PARTY_LICENSES"
 
 # A valid Debian-format changelog, max-compressed with no stored name/mtime
 # (-9 -n), 0644.

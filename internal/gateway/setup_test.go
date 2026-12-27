@@ -1,12 +1,14 @@
-package main
+package gateway_test
 
 import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/YuriyVodyasov/llm-router/internal/gateway"
 )
 
-func TestParseGatewayModels(t *testing.T) {
+func TestParseModels(t *testing.T) {
 	tests := []struct {
 		name    string
 		value   string
@@ -36,7 +38,7 @@ func TestParseGatewayModels(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := parseGatewayModels(tt.value)
+			got, err := gateway.ParseModels(tt.value)
 
 			if tt.wantErr {
 				require.Error(t, err)
@@ -50,18 +52,35 @@ func TestParseGatewayModels(t *testing.T) {
 	}
 }
 
-func TestGatewayModelNamesSorted(t *testing.T) {
+func TestModelNamesSorted(t *testing.T) {
 	models := map[string]string{
 		"zeta":  "a",
 		"alpha": "b",
 		"mid":   "c",
 	}
 
-	got := gatewayModelNames(models)
+	got := gateway.ModelNames(models)
 
 	require.Equal(t, []string{"alpha", "mid", "zeta"}, got)
 }
 
-func TestGatewayModelNamesEmpty(t *testing.T) {
-	require.Nil(t, gatewayModelNames(nil))
+func TestModelNamesEmpty(t *testing.T) {
+	require.Nil(t, gateway.ModelNames(nil))
+}
+
+func TestBuildSetupDisabled(t *testing.T) {
+	got, err := gateway.BuildSetup(false, "", "", "")
+
+	require.NoError(t, err)
+	require.Nil(t, got.Handler)
+	require.Nil(t, got.Models)
+}
+
+func TestBuildSetupRequiresBaseURL(t *testing.T) {
+	t.Setenv("GATEWAY_API_KEY", "sk-test")
+
+	_, err := gateway.BuildSetup(true, "", "gpt=gpt-4o", "")
+
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "base URL")
 }

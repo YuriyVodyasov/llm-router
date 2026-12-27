@@ -7,7 +7,8 @@ import (
 	"syscall"
 )
 
-// setBroadcast enables SO_BROADCAST for subnet-directed and limited broadcast sends.
+// setBroadcast enables SO_BROADCAST on the socket so it may send to
+// subnet-directed and limited broadcast addresses.
 func setBroadcast(rawConn syscall.RawConn) error {
 	const enable = 1
 

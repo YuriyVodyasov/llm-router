@@ -137,8 +137,8 @@ func newTestNode(t *testing.T, paths *mtls.DevCertPaths, id string) *testNode {
 	}
 
 	n.syncer = membership.NewSyncer(n.table, quicx.NewConnCache(clientTLS, false), self)
-	n.syncer.OnPeerState = func(_ string, _ string, st tunnelfb.NodeStateInfo) {
-		n.mergeSettings(st)
+	n.syncer.OnPeerState = func(ctx context.Context, _ string, _ string, st tunnelfb.NodeStateInfo) {
+		n.mergeSettings(ctx, st)
 	}
 
 	go n.serveControl(ctx, listener)
@@ -209,9 +209,7 @@ func (n *testNode) putLocal(key, value string) {
 	}
 }
 
-func (n *testNode) mergeSettings(st tunnelfb.NodeStateInfo) {
-	ctx := context.Background()
-
+func (n *testNode) mergeSettings(ctx context.Context, st tunnelfb.NodeStateInfo) {
 	for _, entry := range st.Settings {
 		if entry.Key == "" {
 			continue

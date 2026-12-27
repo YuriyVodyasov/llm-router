@@ -15,7 +15,7 @@ import (
 )
 
 // Failure detection defaults: a peer missing ~5 announcements is dead;
-// long-silent entries are pruned to bound memory.
+// long-silent entries are dropped entirely to bound memory.
 const (
 	defaultPeerTimeout = 10 * time.Second
 	pruneFactor        = 5
@@ -45,12 +45,14 @@ type Peer struct {
 	// State is the full NodeState from state sync; nil until first sync.
 	State *tunnelfb.NodeStateInfo
 
-	// RTTMs is the smoothed state-sync round-trip in whole ms; 0 means never measured.
+	// RTTMs is the smoothed round-trip time of the state-sync exchange,
+	// in whole milliseconds; 0 means never measured. It is this node's own
+	// observation of the path, not an announced value.
 	RTTMs uint32
 
-	// stateAppliedAt and loadObservedAt record when State / the load trio were
-	// last refreshed; comparing them decides whose load numbers are fresher on a
-	// same-generation re-announcement.
+	// stateAppliedAt is when State was last written by ApplyNodeState;
+	// loadObservedAt is when ObserveLoad last refreshed the load trio.
+	// Comparing them decides whose load numbers are fresher.
 	stateAppliedAt time.Time
 	loadObservedAt time.Time
 }
@@ -63,9 +65,10 @@ type Table struct {
 	peers   map[string]*Peer
 
 	// alive caches the pre-sorted Alive() snapshot so the per-request routing
-	// view never re-sorts. It is invalidated by every mutation and rebuilt when
-	// older than timeout/2 (silence can expire without a mutation); the returned
-	// slice is shared between concurrent calls — treat it as read-only.
+	// view never re-allocates/sorts the table. Invalidated only by
+	// composition-changing mutations and force-rebuilt when older than
+	// timeout/2. Payload-only mutations do not invalidate it.
+	// Callers must treat the slice as read-only.
 	alive   []Peer
 	aliveAt time.Time
 }
@@ -82,10 +85,10 @@ func New(cfg Config) *Table {
 	}
 }
 
-// ObserveAnnouncement records discovery contact. A lower gen in a late packet
-// is ignored, but contact still proves liveness. Returns true when the peer is
-// not yet fully synced (brand-new entry or State == nil), signaling that an
-// immediate state exchange is worthwhile.
+// ObserveAnnouncement records contact made through discovery. A lower gen in
+// a late packet is ignored, but the contact still proves liveness. It returns
+// true when the peer is not yet fully synced (brand-new entry or State == nil),
+// signaling the caller that an immediate state exchange is worthwhile.
 func (t *Table) ObserveAnnouncement(announcement discovery.Announcement, now time.Time) bool {
 	if announcement.NodeID == "" || announcement.NodeID == t.selfID {
 		return false
@@ -117,14 +120,14 @@ func (t *Table) ObserveAnnouncement(announcement discovery.Announcement, now tim
 	return peer.State == nil
 }
 
-// ApplyNodeState merges a full QUIC state. Unknown peers are registered on the
-// spot (the sync connection proves both existence and address); stale
-// generations do not overwrite newer state; on a same-generation
-// re-announcement a fresher piggybacked load wins over the announced numbers.
+// ApplyNodeState merges a full state received from a peer over QUIC.
+// Unknown peers are registered on the spot. Stale generations do not
+// overwrite newer state; on a same-generation re-announcement a fresher
+// piggybacked load observation wins over the announced numbers.
 //
-// The dialable address comes from discovery (advertised QUIC port); an inbound
-// connection's remote port is ephemeral, so only its host part may refresh the
-// stored address (a node that changed networks).
+// The peer's dialable address comes from discovery (advertised QUIC port);
+// an inbound connection's remote port is ephemeral, so only its IP part may
+// refresh the stored address.
 func (t *Table) ApplyNodeState(peerID, addr string, state tunnelfb.NodeStateInfo, gen uint64, now time.Time) bool {
 	if peerID == "" || peerID == t.selfID {
 		return false
@@ -146,8 +149,9 @@ func (t *Table) ApplyNodeState(peerID, addr string, state tunnelfb.NodeStateInfo
 	if gen >= peer.Gen {
 		stateCopy := state
 
-		// Same-generation re-announcement: the announced load is up to a
-		// sync interval stale, so a fresher piggybacked observation wins.
+		// Same-generation re-announcement: the announced load numbers were
+		// computed up to a full sync interval ago and must not roll back a
+		// fresher piggybacked observation taken during active traffic.
 		if gen == peer.Gen && peer.State != nil && peer.loadObservedAt.After(peer.stateAppliedAt) {
 			stateCopy.LoadPercent = peer.State.LoadPercent
 			stateCopy.Inflight = peer.State.Inflight
@@ -166,9 +170,10 @@ func (t *Table) ApplyNodeState(peerID, addr string, state tunnelfb.NodeStateInfo
 	return true
 }
 
-// ObserveLoad applies load piggybacked on a data-plane response: fresher than
-// gen-based sync, it does not bump the generation (no sync storms). It also
-// proves liveness.
+// ObserveLoad applies load piggybacked on a data-plane response from the
+// peer: fresher than gen-based sync and does not bump the generation (load
+// is continuous, sync storms are not welcome). The contact also proves
+// liveness.
 func (t *Table) ObserveLoad(peerID string, loadPercent uint8, inflight, queue uint32, now time.Time) {
 	if peerID == "" || peerID == t.selfID {
 		return
@@ -182,6 +187,10 @@ func (t *Table) ObserveLoad(peerID string, loadPercent uint8, inflight, queue ui
 		return // nothing to refresh yet — state sync fills it in later
 	}
 
+	// A brand-new or revived peer changes the alive composition — invalidate.
+	// A payload-only refresh of an already-alive peer does not.
+	wasAlive := !peer.LastSeen.IsZero() && now.Sub(peer.LastSeen) <= t.timeout
+
 	stateCopy := *peer.State
 	stateCopy.LoadPercent = loadPercent
 	stateCopy.Inflight = inflight
@@ -191,7 +200,9 @@ func (t *Table) ObserveLoad(peerID string, loadPercent uint8, inflight, queue ui
 	peer.loadObservedAt = now
 	peer.LastSeen = now
 
-	t.markDirty()
+	if !wasAlive {
+		t.markDirty()
+	}
 }
 
 // rttEWMANum / rttEWMDen weight the exponential moving average: new sample
@@ -214,17 +225,16 @@ func (t *Table) SetSelfID(id string) {
 	t.selfID = id
 }
 
-// ObserveRTT records a successful state-sync round-trip as a smoothed
-// millisecond value. Unknown peers are ignored; failures never reach this
-// method (they say nothing about latency).
+// ObserveRTT records a successful state-sync round-trip duration for a peer
+// as a smoothed millisecond value. Unknown peers are ignored; failures never
+// reach this method (they say nothing about latency).
 func (t *Table) ObserveRTT(peerID string, rtt time.Duration) {
 	if peerID == "" || peerID == t.selfID || rtt <= 0 {
 		return
 	}
 
-	// A positive sub-ms sample rounds to 0 ms, colliding with rttUnknownSentinel;
-	// floor at 1 so a real reading never reads as "unknown" and the EWMA cannot
-	// drift the average back to the sentinel.
+	// A positive-but-sub-ms measurement truncates to 0 ms, which collides with
+	// rttUnknownSentinel; floor at 1 so a real reading never reads as "unknown".
 	//nolint:gosec // rtt > 0 is guarded; the cast only truncates large values, which max(..., 1) floors
 	sample := max(uint32(rtt.Milliseconds()), 1)
 
@@ -240,15 +250,27 @@ func (t *Table) ObserveRTT(peerID string, rtt time.Duration) {
 	case rttUnknownSentinel:
 		peer.RTTMs = sample // a positive measurement must not read as "unknown"
 	default:
-		peer.RTTMs = peer.RTTMs*(rttEWMDen-rttEWMANum)/rttEWMDen + sample*rttEWMANum/rttEWMDen
+		// One division for the whole blend: dividing each weighted term
+		// separately floors both contributions and can collapse a sub-ms LAN
+		// peer to rttUnknownSentinel. Summing first keeps the error below one
+		// division (every sample >= 1, so the result >= 1 and never the sentinel).
+		blend := (uint64(peer.RTTMs)*uint64(rttEWMDen-rttEWMANum) +
+			uint64(sample)*uint64(rttEWMANum)) / uint64(rttEWMDen)
+
+		// blend <= max(peer.RTTMs, sample) by construction, so it fits.
+		//nolint:gosec // bounded by the operands' uint32 range
+		peer.RTTMs = uint32(blend)
 	}
 
-	t.markDirty()
+	// Payload-only: RTTMs feeds the router's tie-break, but it is a snapshot
+	// field the cache is allowed to serve stale for up to timeout/2 — no
+	// invalidation, so the per-request routing path never re-sorts on a
+	// piggybacked measurement.
 }
 
 // mergeAddr keeps the stored dialable address, refreshing only the host part
-// when an observation reports a different one; an empty side takes the other
-// wholesale.
+// when an observation reports a different one. An empty stored address takes
+// the observation wholesale.
 func mergeAddr(current, observed string) string {
 	if observed == "" {
 		return current
@@ -268,9 +290,9 @@ func mergeAddr(current, observed string) string {
 	return net.JoinHostPort(obsHost, curPort)
 }
 
-// Alive returns reachable peers sorted by ID (restored-but-never-contacted
-// entries are excluded). The returned slice is the cached snapshot — shared and
-// read-only.
+// Alive returns reachable peers sorted by ID: contacted within the timeout
+// window (restored-from-snapshot entries are excluded). It serves from a
+// pre-sorted snapshot cache; the returned slice must be treated as immutable.
 func (t *Table) Alive(now time.Time) []Peer {
 	t.mu.RLock()
 

@@ -11,10 +11,11 @@ import (
 	"strings"
 )
 
-// probe is the Linux slot reader: it learns the llama-server port from the
-// parent's /proc cmdline (D-2), probes /health for the busy signal (D-3), and
-// optionally refines via /metrics (D-4). ok is false when no llama-server is
-// found or a probe fails, so the caller keeps its last good reading.
+// probe is the Linux slot reader (D-5): it learns the local llama-server port
+// from the parent process's /proc/<pid>/cmdline (D-2), probes /health for the
+// "no slot available" busy signal (D-3), and optionally refines via /metrics
+// slot counters (D-4). ok is false when no llama-server is found or any probe
+// fails, so the caller keeps its last good reading.
 func probe() (Snapshot, bool) {
 	ports := FindLlamaServerPorts("/proc")
 	if len(ports) == 0 {
@@ -35,6 +36,8 @@ func probe() (Snapshot, bool) {
 	return Snapshot{}, false
 }
 
+// busySlots renders a /health busy verdict into the slot count: a busy slot
+// is one generating; the /health surface reports the verdict, not a count.
 func busySlots(busy bool) int {
 	if busy {
 		return 1
@@ -43,17 +46,20 @@ func busySlots(busy bool) int {
 	return 0
 }
 
-// llamaServerBin is Ollama's local inference runner; its port is learned from
-// the parent's /proc/<pid>/cmdline.
-const llamaServerBin = "llama-server"
+const (
+	// llamaServerBin is the runnable name of Ollama's local inference runner; its
+	// port is learned from the parent process's /proc/<pid>/cmdline.
+	llamaServerBin = "llama-server"
 
-// portFlag is the listen-port flag Ollama passes. The fixed name avoids the
-// lookalikes "-c" (num_ctx) and "--host" (127.0.0.1), which would misread it.
-const portFlag = "--port"
+	// portFlag is the flag Ollama passes for the listen port. The fixed name
+	// avoids the lookalikes "-c" (num_ctx) and "--host" (127.0.0.1).
+	portFlag = "--port"
+)
 
 // FindLlamaServerPorts returns the listen ports of every local llama-server
-// invocation from <root>/<pid>/cmdline; a root argument lets tests drive a fake
-// tree. Read errors are skipped; the order of ports is undefined.
+// invocation, read from <root>/<pid>/cmdline. Read errors are skipped, not
+// reported: an unreadable pid is "no server here", not a failure of the scan.
+// The order of ports is undefined; callers must not rely on it.
 func FindLlamaServerPorts(root string) []int {
 	entries, err := os.ReadDir(root)
 	if err != nil {
@@ -81,6 +87,7 @@ func FindLlamaServerPorts(root string) []int {
 	return ports
 }
 
+// isPid reports whether a /proc entry name is a numeric process id.
 func isPid(name string) bool {
 	if name == "" {
 		return false
@@ -95,6 +102,9 @@ func isPid(name string) bool {
 	return true
 }
 
+// portFromCmdline extracts the listen port of a llama-server invocation.
+// ok is false for a non-llama-server process, a missing or unparseable port,
+// or an out-of-range port.
 func portFromCmdline(raw []byte) (int, bool) {
 	fields := splitNULs(raw)
 	if len(fields) == 0 || path.Base(fields[0]) != llamaServerBin {
@@ -110,6 +120,9 @@ func portFromCmdline(raw []byte) (int, bool) {
 	return 0, false
 }
 
+// parsePort reads the port from a port-flag token in either spelling: attached
+// (--port=NNNN) or detached (--port NNNN, via next). ok is false when arg is
+// not a port flag or its value does not parse or is out of range.
 func parsePort(arg, next string) (int, bool) {
 	if name, value, attached := strings.Cut(arg, "="); attached {
 		if name == portFlag {
@@ -126,6 +139,8 @@ func parsePort(arg, next string) (int, bool) {
 	return 0, false
 }
 
+// readPort parses a port string, reporting ok only when it parses and is in
+// the valid TCP range.
 func readPort(value string) (int, bool) {
 	port, err := strconv.Atoi(value)
 	if err != nil || !inPortRange(port) {
@@ -135,6 +150,7 @@ func readPort(value string) (int, bool) {
 	return port, true
 }
 
+// nextArg returns the token following arg at index i, or "" if arg is last.
 func nextArg(fields []string, i int) string {
 	if i+1 < len(fields) {
 		return fields[i+1]
@@ -143,6 +159,7 @@ func nextArg(fields []string, i int) string {
 	return ""
 }
 
+// inPortRange reports whether port is a valid TCP port.
 func inPortRange(port int) bool {
 	const (
 		minPort = 1
@@ -152,6 +169,8 @@ func inPortRange(port int) bool {
 	return port >= minPort && port <= maxPort
 }
 
+// splitNULs splits a NUL-separated cmdline. A trailing NUL yields a final
+// empty field, which callers ignore; an empty input yields no fields.
 func splitNULs(raw []byte) []string {
 	if len(raw) == 0 {
 		return nil

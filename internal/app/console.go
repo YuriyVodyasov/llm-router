@@ -1,4 +1,4 @@
-package main
+package app
 
 import (
 	"context"
@@ -10,8 +10,13 @@ import (
 	"github.com/YuriyVodyasov/llm-router/internal/router"
 )
 
-// startConsole launches the web console on addr (empty disables it), wiring
-// its shutdown into the closer. Returns nil when disabled.
+// startConsole launches the web console on addr (empty disables it); it shuts
+// down when the derived context is canceled. The returned stopper cancels and
+// awaits a bounded drain (for the shutdown closer); nil when the console is
+// disabled. Settings edits and the occupied/share toggles go through the
+// cluster settings manager on node, which persists them stamped with this
+// node's ID and bumps the generation, so changes replicate through state sync
+// like any local write.
 func startConsole(
 	parent context.Context,
 	node *cluster.Node,
@@ -50,8 +55,10 @@ func startConsole(
 	}
 }
 
-// consoleConfig wires the console handler to the node's views and the
-// cluster settings manager.
+// consoleConfig wires the console handler to the node's views and the cluster
+// settings manager. The mutating callbacks run on the node-lifetime root
+// context passed in, so state changes persist and replicate like any local
+// write.
 func consoleConfig(
 	root context.Context,
 	node *cluster.Node,
@@ -87,5 +94,6 @@ func consoleConfig(
 	}
 }
 
-// errConsoleStopTimeout is returned when the console does not drain in time.
+// errConsoleStopTimeout is returned when the console does not drain within
+// its closer budget.
 var errConsoleStopTimeout = errors.New("console did not stop in time")

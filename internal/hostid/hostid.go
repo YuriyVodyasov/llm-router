@@ -1,6 +1,6 @@
-// Package hostid provides a stable host fingerprint (for detecting cloned
-// nodes at boot) and the set of local IPs (for telling self-echoes from
-// identity twins).
+// Package hostid provides machine-level identity material: a stable
+// fingerprint of the host (for detecting cloned nodes at boot) and the set
+// of local IP addresses (for telling self-echoes from identity twins).
 package hostid
 
 import (
@@ -14,7 +14,7 @@ import (
 
 // readMachineID is injectable so tests can feed synthetic ids.
 //
-//nolint:gochecknoglobals // injection seam for tests
+//nolint:gochecknoglobals // injection seam for regression tests
 var readMachineID = platformMachineID
 
 //nolint:gochecknoglobals // sync.Once cache for fingerprint
@@ -23,8 +23,9 @@ var fingerprintOnce sync.Once
 //nolint:gochecknoglobals // cache for the sync.Once above
 var cachedFingerprint string
 
-// Fingerprint is a hex SHA-256 of the platform machine id: stable across
-// reboots, empty when the platform exposes nothing (callers must fail open).
+// Fingerprint returns a hex-encoded SHA-256 of the platform machine id —
+// stable across reboots, different on machines prepared properly, empty
+// when the platform exposes nothing usable (callers must fail open).
 func Fingerprint() string {
 	fingerprintOnce.Do(func() {
 		raw := readMachineID()
@@ -53,8 +54,10 @@ var preferredIPOnce sync.Once
 //nolint:gochecknoglobals // cache for the preferred local IP
 var cachedPreferredIP string
 
-// PreferredLocalIP is the node's advertised local IP: first global IPv4, else
-// IPv6, else "" (loopback-only hosts, cached).
+// PreferredLocalIP returns this node's advertised local IP: the first global
+// (non-loopback, non-link-local, non-multicast) IPv4, else the first such
+// IPv6, else "". It is cached like the local-IP set; a node with no global
+// address (loopback-only) returns "" so callers render a placeholder.
 func PreferredLocalIP() string {
 	preferredIPOnce.Do(func() {
 		localIPsOnce.Do(func() { localIPs = collectLocalIPs() })
@@ -65,6 +68,8 @@ func PreferredLocalIP() string {
 	return cachedPreferredIP
 }
 
+// pickPreferred orders a local-IP set and returns the first global address,
+// preferring IPv4 over IPv6; unparseable entries are skipped.
 func pickPreferred(set map[string]struct{}) string {
 	var (
 		v4s []net.IP
@@ -98,12 +103,14 @@ func pickPreferred(set map[string]struct{}) string {
 	return ""
 }
 
+// isGlobal is true for unicast addresses reachable from off-host (excludes
+// loopback, link-local, multicast and the unspecified address).
 func isGlobal(ip net.IP) bool {
 	return !ip.IsLoopback() && !ip.IsLinkLocalUnicast() &&
 		!ip.IsMulticast() && !ip.IsUnspecified()
 }
 
-// sortIPs orders IPs by 16-byte form so the pick is stable across runs.
+// sortIPs orders IPs by their 16-byte form so the pick is stable across runs.
 func sortIPs(ips []net.IP) []net.IP {
 	slices.SortFunc(ips, func(a, b net.IP) int {
 		return bytes.Compare(a.To16(), b.To16())
@@ -113,7 +120,7 @@ func sortIPs(ips []net.IP) []net.IP {
 }
 
 // IsLocalIP reports whether addr ("host:port" or bare IP) belongs to this
-// machine; unparseable inputs count as non-local.
+// machine. Unparseable inputs count as non-local.
 func IsLocalIP(addr string) bool {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {

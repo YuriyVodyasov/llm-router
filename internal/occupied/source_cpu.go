@@ -12,13 +12,18 @@ type Source interface {
 	Next(ctx context.Context) (float64, bool, error)
 }
 
+// busyScale converts a busy share into a percentage.
 const busyScale = 100.0
 
+// CPUTimesource derives utilization from the aggregate CPU busy share, which
+// the kernel averages over the gap between two reads. GPU is best-effort:
+// gopsutil has no cross-platform GPU reader, so GPU stays 0 until a per-driver
+// source is added; CPU alone drives the auto heuristic today.
 type CPUTimesource struct {
 	last *cpu.TimesStat
 }
 
-// NewCPU returns a fresh CPU sampler; its first Next call is a warm-up that
+// NewCPU returns a fresh CPU sampler. Its first Next call is a warm-up that
 // records the baseline and yields no reading.
 func NewCPU() *CPUTimesource {
 	//nolint:exhaustruct_v5 // unexported baseline is zero-valued
@@ -36,7 +41,7 @@ func (s *CPUTimesource) Next(_ context.Context) (float64, bool, error) {
 	if s.last == nil {
 		s.last = &current
 
-		return 0, false, nil // warm-up: no baseline yet
+		return 0, false, nil // warm-up: no baseline to diff against yet
 	}
 
 	percent := busyPercent(*s.last, current)
@@ -46,7 +51,7 @@ func (s *CPUTimesource) Next(_ context.Context) (float64, bool, error) {
 }
 
 // busyPercent returns the CPU busy share (0..100) over the gap between two
-// kernel samples: 100·(1 − Δidle/Δtotal).
+// kernel time samples: 100 · (1 − Δidle/Δtotal).
 func busyPercent(prev, cur cpu.TimesStat) float64 {
 	prevTotal := total(prev)
 	curTotal := total(cur)

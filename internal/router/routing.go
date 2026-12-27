@@ -10,8 +10,8 @@ import (
 	"github.com/YuriyVodyasov/llm-router/internal/membership"
 )
 
-// RoutingSettingKey is the store/settings key holding the cluster-wide model
-// routing table as a JSON array of RoutingRule.
+// RoutingSettingKey is the store/settings key holding the cluster-wide model routing table as a JSON array of
+// RoutingRule.
 const RoutingSettingKey = "model_routing"
 
 // errInvalidRoutingRules wraps a JSON parse failure in ParseRoutingRules.
@@ -20,10 +20,9 @@ var errInvalidRoutingRules = errors.New("model_routing requires a JSON array of 
 // errRoutingRuleMissingModel marks a rule with no model in ParseRoutingRules.
 var errRoutingRuleMissingModel = errors.New("routing rule missing model")
 
-// ParseRoutingRules decodes a persisted settings value into a rules slice,
-// validating that every rule names a model and that no unknown fields are
-// present (rejects typos in field names). Empty value / "[]" / "null" yield
-// an empty slice without error. The returned slice is a fresh copy.
+// ParseRoutingRules decodes a persisted settings value into a rules slice, validating that every rule names a model
+// and that no unknown fields are present (rejects typos in field names). Empty value / "[]" / "null" yield an empty
+// slice without error. The returned slice is a fresh copy.
 func ParseRoutingRules(value string) ([]RoutingRule, error) {
 	if value == "" || value == "[]" || value == "null" {
 		return nil, nil
@@ -48,8 +47,8 @@ func ParseRoutingRules(value string) ([]RoutingRule, error) {
 	return rules, nil
 }
 
-// RoutingRule maps a model name to a target node and optional fallbacks.
-// Rules are cluster-wide (stored as a JSON blob in settings, LWW-replicated).
+// RoutingRule maps a model name to a target node and optional fallbacks. Rules are cluster-wide (stored as a JSON blob
+// in settings, LWW-replicated).
 type RoutingRule struct {
 	Model         string `json:"model"`
 	TargetNode    string `json:"target_node"`
@@ -62,8 +61,8 @@ type RoutingTable struct {
 	rules []RoutingRule
 }
 
-// NewRoutingTable creates a RoutingTable from a set of rules.
-// Returns nil for an empty set (no-op path in DecideWithTable).
+// NewRoutingTable creates a RoutingTable from a set of rules. Returns nil for an empty set (no-op path in
+// DecideWithTable).
 func NewRoutingTable(rules []RoutingRule) *RoutingTable {
 	if len(rules) == 0 {
 		return nil
@@ -75,8 +74,8 @@ func NewRoutingTable(rules []RoutingRule) *RoutingTable {
 	return &RoutingTable{rules: cp}
 }
 
-// Match finds the best rule for a model name.
-// Priority: exact match > longest prefix (rule without tag matches any tag).
+// Match finds the best rule for a model name. Priority: exact match > longest prefix (rule without tag matches any
+// tag).
 func (t *RoutingTable) Match(model string) *RoutingRule {
 	if t == nil {
 		return nil
@@ -105,9 +104,8 @@ func (t *RoutingTable) Match(model string) *RoutingRule {
 	return bestPrefix
 }
 
-// DecideWithTable consults the routing table before falling back to the
-// default Decide logic. A nil table means no routing table is configured
-// and Decide is called directly.
+// DecideWithTable consults the routing table before falling back to the default Decide logic. A nil table means no
+// routing table is configured and Decide is called directly.
 func DecideWithTable(
 	table *RoutingTable,
 	peers []membership.Peer,
@@ -198,8 +196,7 @@ func isPeerAvailable(peer *membership.Peer) bool {
 	return true
 }
 
-// Rules returns a copy of the routing table's rules, safe to mutate by the
-// caller without affecting the live table.
+// Rules returns a copy of the routing table's rules, safe to mutate by the caller without affecting the live table.
 func (t *RoutingTable) Rules() []RoutingRule {
 	if t == nil {
 		return nil

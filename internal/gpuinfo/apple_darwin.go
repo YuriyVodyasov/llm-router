@@ -74,11 +74,13 @@ import "C"
 import (
 	"log/slog"
 	"sync"
+
+	"github.com/YuriyVodyasov/llm-router/internal/units"
 )
 
 const appleNameBufSize = 128
 
-// appleEntry caches one Metal device's stable identity; counters are
+// appleEntry caches the stable identity of one Metal device; counters are
 // re-read through the IORegistry on every sample.
 type appleEntry struct {
 	name       string
@@ -91,9 +93,11 @@ var (
 	appleGPUs []appleEntry
 )
 
-// appleDevices lists Metal devices and refreshes their IORegistry counters;
-// nil on non-Apple-Silicon Macs. A per-device stat failure zeroes the util
-// but is not a discovery failure.
+// appleDevices lists Metal devices and refreshes their counters; nil on
+// non-Apple-Silicon Macs or when enumeration yields nothing. A per-device
+// IORegistry stat failure leaves the device listed with zeroed utilization
+// (identity preserved), so it is not a discovery failure — the node stays
+// ok=true and only that device's util blinks.
 func appleDevices() ([]Device, error) {
 	appleOnce.Do(func() {
 		appleGPUs = discoverApple()
@@ -140,12 +144,10 @@ func discoverApple() []appleEntry {
 		name := make([]C.char, appleNameBufSize)
 		C.dev_name(dev, &name[0], C.int(len(name)))
 
-		const bytesPerMB = 1024 * 1024
-
 		entries = append(entries, appleEntry{
 			name:       C.GoString(&name[0]),
 			registryID: uint64(C.dev_registry_id(dev)),
-			totalMB:    uint64(C.dev_total_mem(dev)) / bytesPerMB,
+			totalMB:    uint64(C.dev_total_mem(dev)) / units.BytesPerMB,
 		})
 	}
 
@@ -153,14 +155,12 @@ func discoverApple() []appleEntry {
 }
 
 // readAppleStats fetches the PerformanceStatistics counters; a failed read
-// keeps the device with zeroed utilization.
+// keeps the device listed with zeroed utilization.
 func readAppleStats(registryID uint64) (uint8, uint64) {
 	stats := C.read_perf_stats(C.ulonglong(registryID))
 	if stats.ok == 0 {
 		return 0, 0
 	}
 
-	const bytesPerMB = 1024 * 1024
-
-	return clampUint8(uint64(stats.util)), uint64(stats.inuse_sys) / bytesPerMB
+	return clampUint8(uint64(stats.util)), uint64(stats.inuse_sys) / units.BytesPerMB
 }

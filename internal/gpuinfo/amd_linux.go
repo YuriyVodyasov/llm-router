@@ -9,20 +9,21 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/YuriyVodyasov/llm-router/internal/units"
 )
 
-// vendorAMDID is the PCI vendor id amdgpu devices match on.
+// PCI vendor ids, the same constants nvtop's backends match on.
 const vendorAMDID = "0x1002"
 
+// mbFromBytes converts a sysfs byte counter into whole MiB.
 func mbFromBytes(raw string) uint64 {
 	bytes, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 64)
 	if err != nil {
 		return 0
 	}
 
-	const bytesPerMB = 1024 * 1024
-
-	return bytes / bytesPerMB
+	return bytes / units.BytesPerMB
 }
 
 func readTrimmed(path string) (string, error) {
@@ -34,15 +35,16 @@ func readTrimmed(path string) (string, error) {
 	return strings.TrimSpace(string(raw)), nil
 }
 
-// amdCardDesc is the hardware-invariant part of an amdgpu device, cached per
-// drmClass so only counter files are re-read on each sample.
+// amdCardDesc is the hardware-invariant part of an amdgpu device: the PCI device directory plus its static attributes.
+// Re-discovered once per drmClass and cached; only the utilization/memory counter files are re-read on each sample.
 type amdCardDesc struct {
 	deviceDir string
 	driver    string
 	pciID     string
 }
 
-// amdCardCache caches stable card discovery per drmClass.
+// amdCardCache caches stable card discovery per drmClass so the Glob+vendor+readlink walk runs once instead of on
+// every 2s sample tick.
 //
 //nolint:gochecknoglobals // per-class cache to avoid Glob+readlink on every 2s tick
 var amdCardCache = struct {
@@ -50,9 +52,10 @@ var amdCardCache = struct {
 	cards map[string][]amdCardDesc
 }{mu: sync.Mutex{}, cards: make(map[string][]amdCardDesc)}
 
-// amdDevices walks drmClass for amdgpu cards; a returned error means discovery
-// itself failed, not a per-card counter error — an unreadable counter (early
-// probe window) just skips that card so one broken card never poisons the node.
+// amdDevices walks drmClass for cards backed by the amdgpu driver. A returned error means the discovery pass itself
+// failed (the Glob or directory walk could not be read); it is NOT per-card counter errors — a card whose
+// gpu_busy_percent is unreadable yet (early probe window) is simply skipped, so one perpetually-broken card never
+// poisons the node's whole GPU reading.
 func amdDevices(drmClass string) ([]Device, error) {
 	descs, err := amdCardDescs(drmClass)
 	if err != nil {
@@ -82,7 +85,9 @@ func amdDevices(drmClass string) ([]Device, error) {
 	return out, nil
 }
 
-// amdCardDescs returns cached card descriptors for drmClass, discovered on first use.
+// amdCardDescs returns the cached stable card descriptors for drmClass, discovering and caching them on first use. It
+// surfaces a discovery error only when the Glob or directory walk cannot be read; a non-PCI-backed card is skipped,
+// not an error.
 func amdCardDescs(drmClass string) ([]amdCardDesc, error) {
 	amdCardCache.mu.Lock()
 	defer amdCardCache.mu.Unlock()
@@ -117,6 +122,8 @@ func amdCardDescs(drmClass string) ([]amdCardDesc, error) {
 
 	return descs, nil
 }
+
+// --- helpers -----------------------------------------------------------------
 
 func parseUintOrZero(raw string) uint64 {
 	val, _ := strconv.ParseUint(strings.TrimSpace(raw), 10, 64)

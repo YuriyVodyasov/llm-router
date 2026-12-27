@@ -1,9 +1,8 @@
 // Package cluster owns the node's control plane: identity, peer table,
 // discovery, state sync, resource telemetry and runtime twin recovery. The
-// Node aggregate wires three cohesive sub-components — the control-plane
-// loops (plane), twin recovery (rotation) and resources/telemetry
-// (telemetry) — and exposes the narrow seams the composition root feeds to
-// the ingress router, the egress control stream and the console.
+// Node aggregate wires the plane/rotation/telemetry sub-components and exposes
+// the narrow seams the composition root feeds to the ingress router, the
+// egress control stream and the console.
 package cluster
 
 import (
@@ -31,7 +30,7 @@ import (
 	"github.com/YuriyVodyasov/llm-router/pkg/version"
 )
 
-// Config bundles everything the control plane needs besides flags parsed in main.
+// Config bundles everything the control plane needs besides flags already parsed in main.
 type Config struct {
 	DBPath        string
 	QUICPort      int
@@ -40,48 +39,49 @@ type Config struct {
 	// OllamaURL is the local Ollama base URL for registry polls.
 	OllamaURL string
 
-	// UserMachine tags this node as a user machine (vs a server role) in the
-	// NodeState it announces; the Node is the single owner of that field.
+	// UserMachine tags this node as a user machine (vs a server role) in the NodeState it announces.
 	UserMachine bool
 
 	ClientCert string
 	ClientKey  string
 	CA         string
 
-	// ConnCache is the shared per-peer QUIC connection cache; control and data
-	// streams to a peer ride a single connection. nil builds a private cache
-	// from the cert flags (multiplies handshakes per pair).
+	// ConnCache is the shared per-peer QUIC connection cache; the ingress
+	// data plane uses the same one. nil loads the client mTLS from the cert
+	// flags and builds a private cache (multiplies handshakes per pair).
 	ConnCache *quicx.ConnCache
 
-	// EnableQlog enables qlog tracing on control-plane dials (only when ConnCache is nil).
+	// EnableQlog enables qlog tracing on control-plane dials (only used when ConnCache is nil).
 	EnableQlog bool
 
-	// LocalIP supplies the node's advertised local IP for the console self
-	// row; nil defaults to hostid.PreferredLocalIP.
+	// LocalIP supplies the node's advertised local IP for the console self row; nil defaults to hostid.PreferredLocalIP.
 	LocalIP func() string
 
-	// GatewayModels are the Ollama model names this node serves through a
-	// gateway node; unioned into the advertised registry so the router can
-	// steer these models here.
+	// GatewayModels is the list of Ollama model names this node serves through
+	// a gateway node (OpenAI-compatible upstream); unioned into the advertised registry.
 	GatewayModels []string
 }
 
-// Node owns the control plane and its sub-components; zero values until Start.
+// Node owns the node's control plane: identity, peer table, discovery, state
+// sync and snapshot persistence, plus the sub-components that run the loops,
+// twin recovery and resource telemetry. Zero values until Start succeeds.
 type Node struct {
-	// Manager embeds the cluster settings API (reserved toggles + generic
-	// editor + routing table seam); its promoted methods are the console's
-	// mutation path.
+	// Manager embeds the cluster settings API; wired in Start after the state
+	// it applies to exists. Its promoted methods are the console's mutation path.
 	*management.Manager
 
 	db     *store.Store
 	table  *membership.Table
 	syncer *membership.Syncer
 
+	// peers is the shared per-peer QUIC connection cache: the syncer's control streams and the ingress data plane draw
+	// from the same pool.
 	peers *quicx.ConnCache
 
 	gen atomic.Uint64
 
-	selfID atomic.Value // string; rotation-aware, read via SelfID()
+	// selfID holds the current node id; runtime twin recovery may rotate it, so readers go through SelfID().
+	selfID atomic.Value // string
 
 	hostname    string
 	nodeVer     string
@@ -89,30 +89,36 @@ type Node struct {
 
 	ollamaURL string
 
-	quicPort      int
-	broadcastPort int
-
+	// occupied decides whether the node is user-occupied and dropped from routing.
 	occupied *occupied.Detector
 
-	// shared reflects the share toggle; false drops the node from peers'
+	// shared reflects whether the node opts in to inbound cluster routing (share toggle); false drops it from peers'
 	// candidate collection.
 	shared atomic.Bool
 
+	// routingTable holds the cluster-wide model routing table (from the model_routing setting); nil when no rules are
+	// configured.
 	routingTable atomic.Pointer[router.RoutingTable]
 
-	localIP func() string
+	// selfAddr is this node's advertised QUIC address (host:port), computed once in Start; the address does not change in
+	// process life.
+	selfAddr string
 
+	// gatewayModels is the gateway-served model registry, unioned into the advertised model list.
 	gatewayModels []string
 
+	// Sub-components, each owning its own state and loops.
 	plane     *plane
 	rotation  *rotation
 	telemetry *telemetry
 
+	// events is the async routing-history writer; its worker flushes route decisions to the store off the request hot
+	// path.
 	events *eventLog
 
-	// settingsMu guards the cached announcement settings snapshot, taken
-	// against Store.SettingsGen so gossip doesn't re-read a converged table
-	// on every sync exchange.
+	// settingsMu guards settingsGen/settingsValid/settingsEntries: the
+	// announcement settings snapshot is cached against Store.SettingsGen so
+	// gossip doesn't re-read a converged table on every sync exchange.
 	settingsMu      sync.Mutex
 	settingsGen     uint64
 	settingsValid   bool
@@ -126,8 +132,9 @@ func (n *Node) SelfID() string {
 	return id
 }
 
-// Start opens the state DB, restores identity/peers/settings and wires the
-// sub-components. It does not start loops — call ServeLoops.
+// Start opens the state DB, restores identity and the peer snapshot, builds
+// the syncer, the settings manager and the three sub-components, then
+// restores the persisted settings. It does not start any loops — call ServeLoops.
 //
 //nolint:funlen // orchestrates DB, identity, peers, syncer and sub-components
 func Start(ctx context.Context, cfg Config) (*Node, error) {
@@ -165,37 +172,37 @@ func Start(ctx context.Context, cfg Config) (*Node, error) {
 		localIP = hostid.PreferredLocalIP
 	}
 
+	selfAddr := joinSelfAddr(localIP(), cfg.QUICPort)
+
 	node := &Node{
 		db:              stateDB,
 		table:           table,
-		peers:           nil,
-		syncer:          nil,
+		peers:           nil, // wired below, after the shared cache is resolved
+		syncer:          nil, // built below with a state source bound to node
 		gen:             atomic.Uint64{},
 		selfID:          atomic.Value{},
 		hostname:        hostname,
 		nodeVer:         version.New().Ver,
 		userMachine:     cfg.UserMachine,
 		ollamaURL:       cfg.OllamaURL,
-		quicPort:        cfg.QUICPort,
-		broadcastPort:   cfg.BroadcastPort,
 		occupied:        detector,
 		shared:          atomic.Bool{},
 		routingTable:    atomic.Pointer[router.RoutingTable]{},
-		localIP:         localIP,
+		selfAddr:        selfAddr,
 		gatewayModels:   cfg.GatewayModels,
-		Manager:         nil,
+		Manager:         nil, // wired below with closures over node
 		plane:           nil,
 		rotation:        nil,
 		telemetry:       nil,
-		events:          nil,
+		events:          nil, // built below in Start
 		settingsMu:      sync.Mutex{},
 		settingsGen:     0,
-		settingsValid:   false,
+		settingsValid:   false, // first announce builds the cache eagerly
 		settingsEntries: nil,
 	}
 	node.selfID.Store(ident.ID)
-	node.gen.Store(1)
-	node.shared.Store(true)
+	node.gen.Store(1)       // bumped whenever local state changes (load updates come later phases)
+	node.shared.Store(true) // shared by default; share toggle opts out
 
 	conns := cfg.ConnCache
 	if conns == nil {
@@ -213,6 +220,8 @@ func Start(ctx context.Context, cfg Config) (*Node, error) {
 
 	node.syncer = membership.NewSyncer(table, node.peers, node.CurrentState)
 
+	// The cluster settings API applies to runtime state through narrow hooks;
+	// Start owns their wiring so the manager itself stays field-free.
 	node.Manager = management.New(management.Config{
 		Store:  stateDB,
 		SelfID: node.SelfID,
@@ -247,6 +256,8 @@ func Start(ctx context.Context, cfg Config) (*Node, error) {
 	})
 	node.Restore(ctx)
 
+	// Sub-components: the control-plane loops (plane), resources/telemetry
+	// (telemetry) and twin recovery (rotation) each take the narrow seams they need.
 	node.plane = newPlane(planeConfig{
 		table:         table,
 		syncer:        node.syncer,
@@ -268,8 +279,9 @@ func Start(ctx context.Context, cfg Config) (*Node, error) {
 		restartDiscovery: node.plane.restartDiscovery,
 	})
 
-	// Sync callbacks: twin detection triggers rotation; every peer-state
-	// exchange runs the LWW settings merge.
+	// Wire sync callbacks after the sub-components exist: twin detection
+	// (any exchange partner claiming our id triggers rotation) and the LWW
+	// settings merge on every peer-state exchange.
 	node.syncer.OnSelfCollision = node.rotation.onSelfCollision
 	node.syncer.OnPeerState = node.plane.mergePeerState
 
@@ -278,8 +290,7 @@ func Start(ctx context.Context, cfg Config) (*Node, error) {
 	return node, nil
 }
 
-// Stop drains the routing-history writer and closes the state store last,
-// after the background loops stopped.
+// Stop drains the routing-history writer and then closes the state store; it must run last in the shutdown sequence.
 func (n *Node) Stop(ctx context.Context) error {
 	if n.events != nil {
 		n.events.drain()
@@ -293,16 +304,23 @@ func (n *Node) Stop(ctx context.Context) error {
 	return nil
 }
 
-// ServeLoops starts the sub-component loops (goroutines); returns immediately.
+// ServeLoops starts the sub-component loops (discovery, state sync, snapshot,
+// models and resource telemetry). This function returns immediately.
 func (n *Node) ServeLoops(ctx context.Context) {
 	n.plane.Serve(ctx)
 	n.telemetry.Serve(ctx)
 	n.events.run()
 }
 
-// WaitLoops blocks until every loop returns or the ctx budget elapses (cancel
-// the loops' context first); on budget, survivors are abandoned at process exit.
+// WaitLoops blocks until every background loop has returned (shutdown path:
+// cancel the loops' context first). It honors ctx: if the loops do not drain
+// within the budget, the wait returns so ordered shutdown can keep progressing.
+// Loops that survive are abandoned at process exit.
 func (n *Node) WaitLoops(ctx context.Context) {
+	// Mark the plane shutting down before waiting: a rotation racing shutdown
+	// must not relaunch discovery after the WaitGroup is being waited on.
+	n.plane.stop()
+
 	done := make(chan struct{})
 
 	go func() {
@@ -319,39 +337,39 @@ func (n *Node) WaitLoops(ctx context.Context) {
 	}
 }
 
-// CloseAll closes the shared cached peer connections (control + data); it
-// must follow WaitLoops in the shutdown sequence. The ingress role drains
-// its CloseAll first, then this closes whatever remains (idempotent).
+// CloseAll closes the shared cached peer connections (control + data); it must follow WaitLoops in the shutdown
+// sequence.
 func (n *Node) CloseAll() {
 	n.syncer.CloseAll()
 }
 
-// Peers exposes the shared per-peer QUIC connection cache so the ingress
-// config can bind the data plane to the same pool the syncer uses.
+// Peers exposes the shared per-peer QUIC connection cache so the ingress config can bind the data plane to the same
+// pool the syncer uses.
 func (n *Node) Peers() *quicx.ConnCache {
 	return n.peers
 }
 
-// AlivePeers is the router-facing view of live cluster peers. It is the
-// public seam the ingress-router config binds to instead of the raw table.
+// AlivePeers is the router-facing view of live cluster peers. It is the public seam the ingress-router config binds to
+// instead of the raw table.
 func (n *Node) AlivePeers() []membership.Peer {
 	return n.table.Alive(time.Now())
 }
 
-// ObservePeerLoad records a peer's load observation for router decisions and
-// RTT tie-breaking. Public seam, no internal table exposure.
+// ObservePeerLoad records a peer's load observation for routing decisions and RTT tie-breaking. Public seam, no
+// internal table exposure.
 func (n *Node) ObservePeerLoad(peerID string, percent uint8, inflight, queue uint32) {
 	n.table.ObserveLoad(peerID, percent, inflight, queue, time.Now())
 }
 
-// RoutingTable returns the cluster-wide model routing table, or nil when no
-// rules are configured. Mirrors the model_routing setting.
+// RoutingTable returns the cluster-wide model routing table, or nil when no rules are configured. Router-facing seam,
+// mirrors the model_routing setting.
 func (n *Node) RoutingTable() *router.RoutingTable {
 	return n.routingTable.Load()
 }
 
-// RecordEvent hands a routing decision to the async writer; a saturated queue
-// drops (counted) it — the history is diagnostic, not a correctness path.
+// RecordEvent hands a routing decision to the async writer. It never blocks
+// the request path: a saturated queue drops the event (counted, not fatal) —
+// the routing history is a diagnostic, not a correctness path. Public seam.
 func (n *Node) RecordEvent(e store.RouteEvent) {
 	n.events.record(e)
 }
@@ -366,14 +384,13 @@ func (n *Node) HandleIncoming(
 	n.syncer.HandleIncoming(ctx, stream, senderID, senderAddr, state)
 }
 
-// AttachTunnelLoad wires the running egress role into announcements; called
-// once right after the QUIC listener binds.
+// AttachTunnelLoad wires the running egress role into announcements; called once right after the QUIC listener binds.
 func (n *Node) AttachTunnelLoad(src LoadSource) {
 	n.telemetry.attachLoad(src)
 }
 
-// DB exposes the state store to sibling features (the console's settings and
-// event views) without leaking the rest of the runtime.
+// DB exposes the state store to sibling features (the console's settings and event views) without leaking the rest of
+// the runtime.
 func (n *Node) DB() *store.Store {
 	return n.db
 }
@@ -393,23 +410,24 @@ func (n *Node) Shared() bool {
 	return n.shared.Load()
 }
 
-// SelfAddr is this node's advertised QUIC address (host:port) for the console
-// self row; "" when no global local IP is resolvable.
+// SelfAddr is this node's own advertised QUIC address (host:port) for the
+// console self row. It returns "" when no global local IP is resolvable. The
+// address is computed once in Start and cached, so the render path never touches the network.
 func (n *Node) SelfAddr() string {
-	if n.localIP == nil {
-		return ""
-	}
+	return n.selfAddr
+}
 
-	host := n.localIP()
+// joinSelfAddr pairs a host with a QUIC port for the console self row; returns "" for an empty host.
+func joinSelfAddr(host string, port int) string {
 	if host == "" {
 		return ""
 	}
 
-	return net.JoinHostPort(host, strconv.Itoa(n.quicPort))
+	return net.JoinHostPort(host, strconv.Itoa(port))
 }
 
-// SelfModels returns the local model registry, unioned with gateway-served
-// names so a gateway node advertises what it can route.
+// SelfModels returns the local model registry snapshot, unioned with any gateway-served model names so a gateway node
+// advertises what it can route.
 func (n *Node) SelfModels() []tunnelfb.ModelEntry {
 	local := n.plane.modelsSnapshot()
 
@@ -468,20 +486,23 @@ func (n *Node) CurrentState() tunnelfb.NodeStateInfo {
 	}
 }
 
-// selfSettings snapshots the converged settings table for announcement;
-// failures degrade to an empty list. The snapshot is cached against
-// Store.SettingsGen so gossip hits the cache instead of a full read + build per
-// tick (settings converge under LWW and change only on human writes). The cached
-// slice is read-only.
+// selfSettings snapshots the local (already converged) settings table for
+// announcement; failures degrade to an empty list rather than dropping sync.
+// The snapshot is cached against Store.SettingsGen so each gossip tick hits
+// the cache instead of a full table read + FlatBuffers build.
 func (n *Node) selfSettings() []tunnelfb.SettingEntry {
 	n.settingsMu.Lock()
-	defer n.settingsMu.Unlock()
 
 	gen := n.db.SettingsGen()
 	if n.settingsValid && n.settingsGen == gen {
-		return n.settingsEntries
-	}
+		out := n.settingsEntries
+		n.settingsMu.Unlock()
 
+		return out
+	}
+	n.settingsMu.Unlock()
+
+	// Slow path: the DB read can block on I/O, so it happens outside the lock; a concurrent refresh is harmless.
 	list, err := n.db.Settings(context.Background())
 	if err != nil {
 		slog.Warn("cluster: list settings for announcement", "error", err)
@@ -501,6 +522,14 @@ func (n *Node) selfSettings() []tunnelfb.SettingEntry {
 		})
 	}
 
+	n.settingsMu.Lock()
+	defer n.settingsMu.Unlock()
+
+	// Another goroutine may have refreshed the cache while we read; prefer its snapshot when it covers this generation.
+	if n.settingsValid && n.settingsGen >= gen {
+		return n.settingsEntries
+	}
+
 	n.settingsGen = gen
 	n.settingsValid = true
 	n.settingsEntries = out
@@ -508,8 +537,8 @@ func (n *Node) selfSettings() []tunnelfb.SettingEntry {
 	return out
 }
 
-// applyRotatedID installs a freshly rotated identity on the runtime state;
-// it is the rotation component's seam into Node.
+// applyRotatedID installs a freshly rotated identity on the runtime state; it is the rotation component's seam into
+// Node.
 func (n *Node) applyRotatedID(newID string) {
 	n.selfID.Store(newID)
 	n.table.SetSelfID(newID)

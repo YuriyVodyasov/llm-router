@@ -3,34 +3,49 @@ package metrics
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+
+	"github.com/YuriyVodyasov/llm-router/internal/httpsrv"
 )
 
-const metricsReadHeaderTimeout = 5 * time.Second
-const shutdownTimeout = 2 * time.Second
+// ShutdownTimeout bounds the graceful drain after the serving context is
+// canceled; the ingress and egress roles use the same bound.
+const ShutdownTimeout = 2 * time.Second
 
 // Label names shared by the tunnel metrics.
 const (
-	labelRole     = "role"
-	labelMethod   = "method"
-	labelCode     = "code"
-	labelDir      = "direction"
-	labelResult   = "result"
-	labelIngress  = "ingress"
-	labelEgress   = "egress"
-	dirOut        = "out"
-	resultAttempt = "attempt"
+	labelRole   = "role"
+	labelMethod = "method"
+	labelCode   = "code"
+	labelDir    = "direction"
+	labelResult = "result"
 
 	labelReason = "reason"
 )
 
-// Tunnel metrics; each is registered once via promauto at package init.
+// Label values for the role dimension.
+const (
+	LabelIngress = "ingress"
+	LabelEgress  = "egress"
+)
+
+// Label values for the direction dimension. "Out" = bytes leaving this role
+// toward its peer; "In" = bytes arriving at this role from its peer. The
+// egress never emits "in" — all of its bytes go outbound toward the ingress —
+// so the two roles are asymmetric by construction.
+const (
+	DirIn  = "in"
+	DirOut = "out"
+)
+
 var (
 	RequestsTotal = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "tunnel_requests_total",
@@ -97,41 +112,72 @@ var (
 		Name: "tunnel_ollama_busy_total",
 		Help: "Local Ollama 'server busy' (HTTP 503, queue full) responses forwarded by the egress role",
 	})
+
+	ControlSyncFailures = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "tunnel_control_sync_failures_total",
+		Help: "Control-plane state sync attempts that failed (timeout, dial, protocol). Does not drop the shared QUIC conn.",
+	})
 )
 
+// Label values for the result dimension.
 const (
-	ResultOK   = "ok"
-	ResultFail = "fail"
+	ResultOK      = "ok"
+	ResultFail    = "fail"
+	ResultAttempt = "attempt"
 )
+
+// StatusLabel renders an HTTP status code as the `code` label value of
+// RequestsTotal. It is the single owner of the code→label mapping for both
+// transport roles (the P2-A regression: one HTTP 502 must never split into
+// two series). Codes with no text — including out-of-range codes — map to
+// "unknown".
+func StatusLabel(code int) string {
+	if s := http.StatusText(code); s != "" {
+		return s
+	}
+
+	return "unknown"
+}
 
 func Handler() http.Handler {
 	return promhttp.Handler()
 }
 
-// Serve blocks while serving /metrics on addr; canceling ctx shuts the server
-// down gracefully and Serve returns nil.
+// Serve blocks while serving /metrics on addr; canceling ctx shuts the
+// server down gracefully and Serve returns nil.
 func Serve(ctx context.Context, addr string) error {
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", addr)
+	if err != nil {
+		return fmt.Errorf("listen metrics %s: %w", addr, err)
+	}
+
+	return ServeListener(ctx, listener)
+}
+
+// ServeListener serves /metrics on the ready listener until ctx is canceled,
+// then shuts it down gracefully and returns nil. It is the ready-listener
+// split of Serve so callers can learn the bound address before serving starts.
+func ServeListener(ctx context.Context, listener net.Listener) error {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", Handler())
 
 	srv := &http.Server{
-		Addr:              addr,
 		Handler:           mux,
-		ReadHeaderTimeout: metricsReadHeaderTimeout,
+		ReadHeaderTimeout: httpsrv.ReadHeaderTimeout,
 	}
 
-	slog.Info("serving metrics", "addr", addr+"/metrics")
+	slog.Info("serving metrics", "addr", listener.Addr().String()+"/metrics")
 
 	serveErrs := make(chan error, 1)
 	go func() {
-		serveErrs <- srv.ListenAndServe()
+		serveErrs <- srv.Serve(listener)
 	}()
 
 	select {
 	case err := <-serveErrs:
 		return serveResult(err)
 	case <-ctx.Done():
-		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
+		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ShutdownTimeout)
 		defer cancel()
 
 		shutdownErr := srv.Shutdown(sctx)
@@ -140,6 +186,7 @@ func Serve(ctx context.Context, addr string) error {
 	}
 }
 
+// serveResult maps the expected clean-shutdown error to nil.
 func serveResult(err error) error {
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil

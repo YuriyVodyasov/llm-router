@@ -1,5 +1,28 @@
 // FlatBuffers schema for the HTTP-over-QUIC (mTLS) LLM tunnel and the
 // self-organizing cluster control plane.
+//
+// Wire framing: every frame on a QUIC stream is
+//     uint32 big-endian length    +    FlatBuffers Message
+// (see internal/framing). Request bodies are NOT buffered end-to-end: the
+// HttpRequest head carries metadata only and the body streams as
+// StreamChunk(direction=0) frames until is_final.
+//
+// Versioning rules (see docs/architecture.md, ADR-004):
+//     - file_identifier "TUNL" makes every Message self-describing. Writers use
+//       FinishMessageBuffer (emits the magic) and readers use GetRootAsMessage
+//       (ignores the trailing magic), so the frame is backward- and forward-
+//       compatible: a new node and an old node parse each other. A strict
+//       read-side check (MessageBufferHasIdentifier) is a deferred follow-up.
+//     - Every field carries an explicit (id: N) in declaration order. The id
+//       pins the field's physical slot, so new fields can be appended without
+//       shifting existing offsets - it replaces the old "append last by hand"
+//       discipline. The id is a no-op on the generated Go (slots follow
+//       declaration order), so it only documents the slot assignment.
+//     - Reordering an existing field changes its slot (a wire change) and is NOT
+//       done here; see ADR-004 "revisit when".
+//     - Absent-field contract: a field a sender omits decodes as its default
+//       (zero). For the piggybacked load fields that means "not reported"/idle.
+
 namespace tunnel;
 
 file_identifier "TUNL";
@@ -12,7 +35,7 @@ table Header {
 
 // Request head: metadata only. The body travels as StreamChunk frames with
 // direction=0 (client->server) until is_final, so request bodies stream
-// without being buffered.
+// without being buffered (docs/architecture.md, TODO.md ">16 MiB").
 table HttpRequest {
   id:           uint64 (id: 0);
   method:       string (id: 1);
@@ -33,7 +56,7 @@ table HttpResponse {
   is_final:     bool   (id: 4);
   is_websocket: bool   (id: 5);
 
-    // Piggybacked egress load: absent fields mean
+    // Piggybacked egress load (docs/architecture.md): absent fields mean
     // "not reported" and decode as zero.
   load_percent: uint8  (id: 6);    // 0..100, 0 also = idle
   inflight:     uint32 (id: 7);
@@ -49,7 +72,7 @@ table StreamChunk {
   is_final:  bool (id: 2);
   direction: ubyte (id: 3);        // 0 = client->server, 1 = server->client (for WS)
 
-    // Piggybacked egress load on the final frame of a stream:
+    // Piggybacked egress load on the final frame of a stream (docs/architecture.md):
     // absent fields mean "not reported" (e.g. client->server chunks) and decode as zero.
   load_percent: uint8 (id: 4);     // 0..100, 0 also = idle
   inflight:     uint32 (id: 5);
@@ -68,8 +91,8 @@ table ModelInfo {
 table SettingEntry {
   key:       string (id: 0);
   value:     string (id: 1);
-  version:   uint64 (id: 2);       // monotonic per-key counter of the winning write
-  updated_at: int64 (id: 3);       // unix nanos of the winning write
+  version:   uint64 (id: 2);       // per-key write counter; tiebreak below updated_at
+  updated_at: int64 (id: 3);       // HLC write stamp (unix nanos) — orders writes, ADR-005
   writer:    string (id: 4);       // node ID that produced the winning write
 }
 

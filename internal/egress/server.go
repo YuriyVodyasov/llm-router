@@ -7,13 +7,13 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	flatbuffers "github.com/google/flatbuffers/go"
 	"github.com/quic-go/quic-go"
 	"golang.org/x/net/websocket"
 
@@ -23,44 +23,17 @@ import (
 	"github.com/YuriyVodyasov/llm-router/internal/metrics"
 	"github.com/YuriyVodyasov/llm-router/internal/mtls"
 	"github.com/YuriyVodyasov/llm-router/internal/quicx"
+	"github.com/YuriyVodyasov/llm-router/internal/transport"
 	"github.com/YuriyVodyasov/llm-router/internal/tunnelfb"
+	"github.com/YuriyVodyasov/llm-router/internal/units"
 )
 
+// Tunnel transport tuning and wire constants.
 const (
-	ioBufferSize = 32 * 1024
-
 	statusUpstreamError = http.StatusBadGateway
-	statusUpstreamLabel = "502"
-
-	// StreamChunk.direction values, see schema/tunnel.fbs.
-	chunkDirectionClientToServer byte = 0
-	chunkDirectionServerToClient byte = 1
-
-	wsPumpCount = 2
-
-	labelEgress   = "egress"
-	dirOut        = "out"
-	resultOK      = "ok"
-	resultFail    = "fail"
-	resultAttempt = "attempt"
-
-	statusUnknownLabel = "unknown"
 )
 
-// readBufPool reuses the 32 KiB scratch buffers across response and
-// WebSocket pumps.
-//
-//nolint:gochecknoglobals // package-level pool shared across all servers
-var readBufPool = sync.Pool{
-	New: func() any {
-		b := make([]byte, ioBufferSize)
-
-		return &b
-	},
-}
-
-// ControlStreamHandler processes inbound control (NodeState) streams.
-// The handler must write the reply and close the stream.
+// ControlStreamHandler processes inbound control streams; must write the reply and close the stream.
 type ControlStreamHandler func(
 	ctx context.Context,
 	stream *quic.Stream,
@@ -77,63 +50,67 @@ type Config struct {
 	EnableQlog  bool
 	MetricsAddr string // e.g. ":9091"
 
-	// Allow0RTT accepts 0-RTT early data (replayable within quic-go's
-	// anti-replay window); set false when the segment cannot be trusted.
+	// OnListening, when non-nil, is called once the QUIC and metrics listeners are bound, with the bound address of each
+	// (kind "quic"/"metrics").
+	OnListening func(kind, addr string)
+
+	// Allow0RTT accepts 0-RTT early data (default on for the trusted-LAN threat model). Early data is replayable within
+	// quic-go's anti-replay window — set false when the segment cannot be trusted.
 	Allow0RTT bool
 
 	// Control handles cluster control streams; nil ignores them.
 	Control ControlStreamHandler
 
-	// Attach receives the built server after bind, for live-load announcements.
+	// Attach receives the built server right after a successful bind, so embedders can read live load (CurrentLoad) for
+	// their announcements.
 	Attach func(*Server)
 
-	// Gateway, when non-nil, routes Ollama /api/generate and /api/chat to an
-	// OpenAI-compatible provider instead of the local Ollama.
+	// Gateway, when non-nil, turns inbound Ollama /api/generate and /api/chat requests into calls to an OpenAI-compatible
+	// provider instead of the local Ollama.
 	Gateway *gateway.Handler
 }
 
-// Server carries the egress runtime: config plus live request accounting.
-// Build one with Start.
+// Server carries the egress runtime: config plus live request accounting; build one with Start.
 type Server struct {
 	cfg Config
 
-	// upstream is the single HTTP client for the local Ollama, keeping its
-	// keep-alive pool observable and tunable.
+	// upstream is the single HTTP client for the local Ollama, created once in Start.
 	upstream *http.Client
 
-	// inflight feeds the load piggybacked on response frames.
+	// inflight counts proxied HTTP and WebSocket requests; it feeds the load piggybacked on response frames.
 	inflight atomic.Int64
 
-	// handlers tracks active connections for the bounded shutdown grace.
+	// handlers tracks active connections so shutdown can wait a bounded grace for in-flight work.
 	handlers sync.WaitGroup
 
 	// sem bounds concurrent proxied streams; excess gets 503 fast.
 	sem chan struct{}
 
-	// lastBusy is the UnixNano of the most recent local-Ollama 503 ('server
-	// busy'): it keeps the node marked busy when the heuristics read idle;
-	// zero before any 503.
+	// lastBusy holds the UnixNano of the most recent local-Ollama 'server busy' answer (HTTP 503); the auto-occupation
+	// detector reads it so a saturated local Ollama keeps the node marked busy.
 	lastBusy atomic.Int64
 }
 
 // saturatingInflight is the concurrency at which load_percent reaches 100.
 const saturatingInflight = 8
 
-// Run starts the egress, serves until ctx is canceled and returns after a
-// bounded drain of in-flight handlers.
+// Run starts the egress, serves until ctx is canceled and returns after a bounded drain of in-flight handlers.
 func Run(ctx context.Context, cfg Config) error {
 	srv, listener, err := Start(cfg)
 	if err != nil {
 		return err
 	}
 
+	if cfg.OnListening != nil {
+		cfg.OnListening("quic", listener.Addr().String())
+	}
+
 	if cfg.Attach != nil {
 		cfg.Attach(srv)
 	}
 
-	// joinMetrics keeps Run from returning while the metrics port is still
-	// bound (a fast restart would race a second ListenAndServe onto it).
-	metricsDone := joinMetrics(ctx, cfg.MetricsAddr)
+	// The metrics server runs on its own goroutine; joinMetrics keeps run from returning while the port is still bound.
+	metricsDone := joinMetrics(ctx, cfg.MetricsAddr, cfg.OnListening)
 
 	served := make(chan struct{})
 	go func() {
@@ -164,40 +141,34 @@ func Run(ctx context.Context, cfg Config) error {
 		slog.Warn("egress: in-flight handlers still active after grace, abandoning them", "grace", handlerGrace.String())
 	}
 
+	// Release pooled upstream connections before tearing the listener down.
 	srv.upstream.CloseIdleConnections()
 
-	// Closed last: quic-go's Listener.Close tears down accepted connections
-	// too, so this must not happen while streams may still be draining.
+	// Closed last: quic-go's Listener.Close tears down accepted connections too.
 	_ = listener.Close()
 
 	return metricsDone(nil)
 }
 
-// upstreamHeaderTimeout bounds waiting for Ollama's response HEADERS: a hung
-// Ollama fails the request, but cold model loads (headers arrive with the
-// first generated chunk) may take minutes.
-const upstreamHeaderTimeout = 2 * time.Minute
+const (
+	// acceptStopGrace bounds waiting for the accept loop to unwind after the listener closes.
+	acceptStopGrace = 3 * time.Second
 
-// acceptStopGrace bounds the accept loop unwind after the listener closes.
-const acceptStopGrace = 3 * time.Second
+	// handlerGrace bounds waiting for in-flight proxied requests after accepts stopped; generation streams can outlive it
+	// and are abandoned.
+	handlerGrace = 5 * time.Second
+)
 
-// handlerGrace bounds waiting for in-flight requests; long generation
-// streams are abandoned (interrupted streams do not resume).
-const handlerGrace = 5 * time.Second
-
-// metricsDrainGrace bounds the metrics server drain (same 2 s metrics.Serve uses).
-const metricsDrainGrace = 2 * time.Second
-
-// Start binds the QUIC listener (ephemeral ":0" supported) and returns the
-// server; call Serve on the returned listener to accept.
+// Start builds the runtime and binds the QUIC listener described by cfg; call Serve on the returned listener to
+// accept. Exported for tests.
 func Start(cfg Config) (*Server, *quic.Listener, error) {
 	srv := &Server{
 		cfg: cfg,
 		upstream: &http.Client{
-			// No overall Timeout: Ollama generation streams indefinitely.
-			// zero values mirror DefaultTransport; only the header bound is intentional
+			// No overall Timeout: Ollama generation streams indefinitely. zero values mirror DefaultTransport; only the header
+			// bound is intentional
 			Transport: &http.Transport{
-				ResponseHeaderTimeout: upstreamHeaderTimeout,
+				ResponseHeaderTimeout: transport.UpstreamHeaderTimeout,
 			},
 		},
 		inflight: atomic.Int64{},
@@ -221,8 +192,7 @@ func Start(cfg Config) (*Server, *quic.Listener, error) {
 	return srv, listener, nil
 }
 
-// Serve accepts connections on ln until it fails; returning is normal on
-// listener close.
+// Serve accepts connections on ln until it fails (returning is normal on listener close).
 func (s *Server) Serve(ctx context.Context, ln *quic.Listener) {
 	for {
 		conn, acceptErr := ln.Accept(ctx)
@@ -232,58 +202,63 @@ func (s *Server) Serve(ctx context.Context, ln *quic.Listener) {
 			return
 		}
 
-		// Detach handler context: after shutdown starts, in-flight streams
-		// must keep flowing until they end naturally (or are abandoned by
-		// the process exit), not die with the accept loop's ctx.
+		// Detach handler context: in-flight streams must keep flowing after shutdown starts, not die with the accept loop's
+		// ctx.
 		s.handlers.Go(func() {
 			s.handleConn(context.WithoutCancel(ctx), conn)
 		})
 	}
 }
 
-func runMetricsServer(ctx context.Context, addr string) {
-	err := metrics.Serve(ctx, addr)
-	if err != nil {
-		slog.Warn("metrics server", "error", err)
-	}
-}
-
-// joinMetrics starts the metrics server (when addr is set) and returns a join
-// bounded by metricsDrainGrace; a nil addr returns a pass-through join.
-func joinMetrics(ctx context.Context, addr string) func(error) error {
+// joinMetrics starts the metrics server (when addr is set) and returns a join that waits, bounded by
+// metrics.ShutdownTimeout, for its drain before reporting err.
+func joinMetrics(ctx context.Context, addr string, onListening func(kind, addr string)) func(error) error {
 	if addr == "" {
 		return func(err error) error { return err }
+	}
+
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", addr)
+	if err != nil {
+		slog.Warn("egress: metrics listen", "error", err)
+
+		return func(err error) error { return err }
+	}
+
+	if onListening != nil {
+		onListening("metrics", listener.Addr().String())
 	}
 
 	done := make(chan struct{})
 
 	go func() {
-		runMetricsServer(ctx, addr)
+		err := metrics.ServeListener(ctx, listener)
+		if err != nil {
+			slog.Warn("metrics server", "error", err)
+		}
+
 		close(done)
 	}()
 
 	return func(err error) error {
 		select {
 		case <-done:
-		case <-time.After(metricsDrainGrace):
-			slog.Warn("egress: metrics server did not stop in time", "grace", metricsDrainGrace.String())
+		case <-time.After(metrics.ShutdownTimeout):
+			slog.Warn("egress: metrics server did not stop in time", "grace", metrics.ShutdownTimeout.String())
 		}
 
 		return err
 	}
 }
 
-// CurrentLoad snapshots tunnel concurrency for announcements. Queue is
-// structurally zero here (no admission queue), so zero is truthful, not stale.
+// CurrentLoad snapshots the live tunnel concurrency for self-announcements and response piggybacking. Queue is
+// structurally zero (no admission queue).
 func (s *Server) CurrentLoad() tunnelfb.LoadInfo {
-	const percentScale = 100
-
 	current := s.inflight.Load()
 	if current <= 0 {
-		return tunnelfb.LoadInfo{Percent: 0, Inflight: 0, Queue: 0}
+		return tunnelfb.ZeroLoadInfo()
 	}
 
-	percent := min(current*percentScale/saturatingInflight, percentScale)
+	percent := min(current*units.MaxPercent/saturatingInflight, units.MaxPercent)
 
 	inflight := min(current, math.MaxUint32)
 
@@ -294,8 +269,8 @@ func (s *Server) CurrentLoad() tunnelfb.LoadInfo {
 	}
 }
 
-// LastBusy returns the most recent local-Ollama 'server busy' stamp, or the
-// zero time when the egress never saw one.
+// LastBusy returns the timestamp of the most recent local-Ollama 'server busy' answer (HTTP 503), or the zero time
+// when the egress never saw one.
 func (s *Server) LastBusy() time.Time {
 	nanosec := s.lastBusy.Load()
 	if nanosec == 0 {
@@ -305,7 +280,7 @@ func (s *Server) LastBusy() time.Time {
 	return time.Unix(0, nanosec)
 }
 
-func (s *Server) handleConn(ctx context.Context, conn quicx.Connection) {
+func (s *Server) handleConn(ctx context.Context, conn *quic.Conn) {
 	defer func() { _ = conn.CloseWithError(0, "done") }()
 
 	slog.Info("egress: new connection", "remote", conn.RemoteAddr().String())
@@ -316,7 +291,7 @@ func (s *Server) handleConn(ctx context.Context, conn quicx.Connection) {
 			return
 		}
 
-		metrics.ActiveStreams.WithLabelValues(labelEgress).Inc()
+		metrics.ActiveStreams.WithLabelValues(metrics.LabelEgress).Inc()
 
 		go s.handleStream(ctx, conn.RemoteAddr().String(), stream)
 	}
@@ -325,7 +300,7 @@ func (s *Server) handleConn(ctx context.Context, conn quicx.Connection) {
 //nolint:funlen // dispatches control vs. data and enforces admission
 func (s *Server) handleStream(ctx context.Context, remoteAddr string, stream *quic.Stream) {
 	defer func() {
-		metrics.ActiveStreams.WithLabelValues(labelEgress).Dec()
+		metrics.ActiveStreams.WithLabelValues(metrics.LabelEgress).Dec()
 
 		_ = stream.Close()
 	}()
@@ -343,6 +318,7 @@ func (s *Server) handleStream(ctx context.Context, remoteAddr string, stream *qu
 
 	switch msg.PayloadType() {
 	case tunnel.PayloadHttpRequest:
+		// data plane — handled below
 
 	case tunnel.PayloadNodeState:
 		s.dispatchControl(ctx, remoteAddr, stream, msg)
@@ -355,16 +331,12 @@ func (s *Server) handleStream(ctx context.Context, remoteAddr string, stream *qu
 		return
 	}
 
-	table := &flatbuffers.Table{}
-
-	if !msg.Payload(table) {
+	reqTable, ok := tunnelfb.HTTPRequestPayloadOf(msg)
+	if !ok {
 		return
 	}
 
-	reqTable := new(tunnel.HttpRequest)
-	reqTable.Init(table.Bytes, table.Pos)
-
-	metrics.BytesTransferred.WithLabelValues(labelEgress, dirOut).Add(float64(len(frame)))
+	metrics.BytesTransferred.WithLabelValues(metrics.LabelEgress, metrics.DirOut).Add(float64(len(frame)))
 
 	if s.sem != nil {
 		select {
@@ -373,8 +345,9 @@ func (s *Server) handleStream(ctx context.Context, remoteAddr string, stream *qu
 		default:
 			s.writeError(stream, reqTable.Id(), "too many concurrent streams")
 			metrics.RequestsTotal.WithLabelValues(
-				labelEgress, string(reqTable.Method()), "503",
+				metrics.LabelEgress, string(reqTable.Method()), metrics.StatusLabel(http.StatusServiceUnavailable),
 			).Inc()
+			metrics.RequestDuration.WithLabelValues(metrics.LabelEgress).Observe(time.Since(start).Seconds())
 
 			return
 		}
@@ -382,7 +355,7 @@ func (s *Server) handleStream(ctx context.Context, remoteAddr string, stream *qu
 
 	if reqTable.IsWebsocket() {
 		s.handleWebSocket(stream, reqTable)
-		metrics.RequestDuration.WithLabelValues(labelEgress).Observe(time.Since(start).Seconds())
+		metrics.RequestDuration.WithLabelValues(metrics.LabelEgress).Observe(time.Since(start).Seconds())
 
 		return
 	}
@@ -391,9 +364,10 @@ func (s *Server) handleStream(ctx context.Context, remoteAddr string, stream *qu
 	s.proxyHTTP(ctx, stream, reqTable)
 	s.inflight.Add(-1)
 
-	metrics.RequestDuration.WithLabelValues(labelEgress).Observe(time.Since(start).Seconds())
+	metrics.RequestDuration.WithLabelValues(metrics.LabelEgress).Observe(time.Since(start).Seconds())
 }
 
+// dispatchControl hands a NodeState control stream to the cluster handler.
 func (s *Server) dispatchControl(ctx context.Context, remoteAddr string, stream *quic.Stream, msg *tunnel.Message) {
 	if s.cfg.Control == nil {
 		slog.Warn("egress: control stream ignored: no handler configured")
@@ -422,8 +396,8 @@ func (s *Server) proxyHTTP(ctx context.Context, stream *quic.Stream, reqTable *t
 
 	target := s.cfg.OllamaURL + string(reqTable.Path())
 
-	// Pipe the client→server body chunks straight upstream: io.Pipe is
-	// unbuffered, so flow control is one chunk — O(chunk) memory, never O(body).
+	// The request body streams in as StreamChunk(direction=client→server) frames: pipe them straight into the upstream
+	// request. io.Pipe is unbuffered, so flow control is one chunk (32 KiB) — O(chunk) memory.
 	bodyReader, bodyWriter := io.Pipe()
 
 	go s.pumpRequestBody(stream, bodyWriter)
@@ -452,7 +426,9 @@ func (s *Server) proxyHTTP(ctx context.Context, stream *quic.Stream, reqTable *t
 	if err != nil {
 		_ = bodyWriter.CloseWithError(err)
 		s.writeError(stream, reqTable.Id(), err.Error())
-		metrics.RequestsTotal.WithLabelValues(labelEgress, string(reqTable.Method()), statusUpstreamLabel).Inc()
+		metrics.RequestsTotal.WithLabelValues(
+			metrics.LabelEgress, string(reqTable.Method()), metrics.StatusLabel(http.StatusBadGateway),
+		).Inc()
 
 		return
 	}
@@ -460,6 +436,7 @@ func (s *Server) proxyHTTP(ctx context.Context, stream *quic.Stream, reqTable *t
 	defer resp.Body.Close()
 
 	if !s.writeResponseHead(stream, reqTable.Id(), resp) {
+		// Response could not start: abandon the request body.
 		_ = bodyWriter.CloseWithError(errStreamAbortedBeforeHead)
 
 		return
@@ -467,17 +444,21 @@ func (s *Server) proxyHTTP(ctx context.Context, stream *quic.Stream, reqTable *t
 
 	s.streamResponseBody(stream, reqTable.Id(), resp.Body)
 
-	// Release the body: the pump ends on the final chunk or the stream's
-	// deferred Close.
+	// Release the upstream request body: the pump ends on the final chunk or on the stream closing under it
+	// (acceptStream's deferred Close).
 	_ = bodyWriter.Close()
 
-	metrics.RequestsTotal.WithLabelValues(labelEgress, string(reqTable.Method()), statusLabel(resp.StatusCode)).Inc()
+	metrics.RequestsTotal.WithLabelValues(
+		metrics.LabelEgress, string(reqTable.Method()), metrics.StatusLabel(resp.StatusCode),
+	).Inc()
 
+	// A 503 from the local Ollama is its scheduler queue full ('server busy'); stamp it so the auto-occupation detector
+	// keeps this node busy for a short window even when the CPU/GPU/ps heuristics read idle.
 	s.noteBusy(resp.StatusCode)
 }
 
-// noteBusy stamps lastBusy on Ollama's 503 (its scheduler queue is full, the
-// only 503 on the generate path) and increments the OllamaBusy metric.
+// noteBusy records a local-Ollama 'server busy' signal (HTTP 503): it stamps lastBusy for the occupied detector and
+// increments the OllamaBusy metric. Ollama's only 503 on the generate path is this error.
 func (s *Server) noteBusy(statusCode int) {
 	if statusCode != http.StatusServiceUnavailable {
 		return
@@ -487,10 +468,13 @@ func (s *Server) noteBusy(statusCode int) {
 	metrics.OllamaBusy.Inc()
 }
 
+// errStreamAbortedBeforeHead signals an upstream response that could not start; the request body is abandoned rather
+// than fed to a dead pipe.
 var errStreamAbortedBeforeHead = errors.New("stream closed before the response head")
 
-// proxyGateway mirrors proxyHTTP against an OpenAI-compatible provider; the
-// provider answer (already Ollama NDJSON) streams back as server→client chunks.
+// proxyGateway forwards one tunneled request to the configured OpenAI-compatible provider instead of the local Ollama.
+// It mirrors proxyHTTP: the request body streams in as StreamChunk frames, the provider answer (already Ollama NDJSON)
+// streams back as StreamChunk(direction=server→client) frames.
 func (s *Server) proxyGateway(ctx context.Context, stream *quic.Stream, reqTable *tunnel.HttpRequest) {
 	bodyReader, bodyWriter := io.Pipe()
 
@@ -515,8 +499,9 @@ func (s *Server) proxyGateway(ctx context.Context, stream *quic.Stream, reqTable
 	s.streamResponseBody(stream, reqTable.Id(), body)
 }
 
-// pumpRequestBody relays client→server chunks into the body pipe until the
-// final one or the stream breaks; response frames on the same stream are ignored.
+// pumpRequestBody relays StreamChunk(direction=client→server) frames into the request-body pipe until the final one
+// (then sends EOF to the upstream) or the pipe/stream breaks. It owns the stream's read side; response frames travel
+// in the same byte stream and are ignored here.
 func (s *Server) pumpRequestBody(stream *quic.Stream, bodyWriter *io.PipeWriter) {
 	for {
 		frame, err := framing.ReadFrame(stream)
@@ -528,20 +513,12 @@ func (s *Server) pumpRequestBody(stream *quic.Stream, bodyWriter *io.PipeWriter)
 
 		msg := tunnelfb.ParseMessage(frame)
 
-		if msg.PayloadType() != tunnel.PayloadStreamChunk {
+		chunk, ok := tunnelfb.StreamChunkPayloadOf(msg)
+		if !ok {
 			continue
 		}
 
-		chunk := new(tunnel.StreamChunk)
-
-		table := &flatbuffers.Table{}
-		if !msg.Payload(table) {
-			continue
-		}
-
-		chunk.Init(table.Bytes, table.Pos)
-
-		if chunk.Direction() != chunkDirectionClientToServer {
+		if chunk.Direction() != tunnelfb.DirectionClientToServer {
 			continue // response-side noise on the same stream: ignore
 		}
 
@@ -565,6 +542,7 @@ func (s *Server) pumpRequestBody(stream *quic.Stream, bodyWriter *io.PipeWriter)
 	}
 }
 
+// applyHeaders copies tunneled Header entries into an http.Header.
 func applyHeaders(dst http.Header, reqTable *tunnel.HttpRequest) {
 	var header tunnel.Header
 
@@ -579,6 +557,7 @@ func (s *Server) writeResponseHead(stream *quic.Stream, id uint64, resp *http.Re
 	return s.writeHead(stream, id, resp.StatusCode, resp.Header)
 }
 
+// writeHead writes a response head with an explicit status and header set.
 func (s *Server) writeHead(stream *quic.Stream, id uint64, status int, hdr http.Header) bool {
 	headPayload := tunnelfb.BuildHTTPResponse(id, status, hdr, nil, false, false, s.CurrentLoad())
 
@@ -587,34 +566,35 @@ func (s *Server) writeHead(stream *quic.Stream, id uint64, status int, hdr http.
 		return false
 	}
 
-	metrics.BytesTransferred.WithLabelValues(labelEgress, dirOut).Add(float64(len(headPayload)))
+	metrics.BytesTransferred.WithLabelValues(metrics.LabelEgress, metrics.DirOut).Add(float64(len(headPayload)))
 
 	return true
 }
 
+// streamResponseBody forwards the upstream body as StreamChunk frames until EOF.
 func (s *Server) streamResponseBody(stream *quic.Stream, id uint64, body io.Reader) {
-	buf, _ := readBufPool.Get().(*[]byte)
-	defer readBufPool.Put(buf)
+	buf := transport.GetReadBuf()
+	defer transport.PutReadBuf(buf)
 
 	for {
 		n, readErr := body.Read(*buf)
 
 		if n > 0 {
-			chunk := tunnelfb.BuildStreamChunk(id, (*buf)[:n], false, chunkDirectionServerToClient,
-				tunnelfb.LoadInfo{Percent: 0, Inflight: 0, Queue: 0})
+			chunk := tunnelfb.BuildStreamChunk(id, (*buf)[:n], false, tunnelfb.DirectionServerToClient,
+				tunnelfb.ZeroLoadInfo())
 
 			err := framing.WriteFrame(stream, chunk)
 			if err != nil {
 				return
 			}
 
-			metrics.BytesTransferred.WithLabelValues(labelEgress, dirOut).Add(float64(n))
+			metrics.BytesTransferred.WithLabelValues(metrics.LabelEgress, metrics.DirOut).Add(float64(n))
 		}
 
 		if readErr == io.EOF {
-			// Refresh the peer's load at stream end: the head carried the value
-			// at request start, a long generation would leave it stale.
-			final := tunnelfb.BuildStreamChunk(id, nil, true, chunkDirectionServerToClient, s.CurrentLoad())
+			// Refresh the peer's load reading at stream end: the head carried the value at request start, so a long generation
+			// would leave it stale.
+			final := tunnelfb.BuildStreamChunk(id, nil, true, tunnelfb.DirectionServerToClient, s.CurrentLoad())
 			_ = framing.WriteFrame(stream, final)
 
 			return
@@ -629,7 +609,7 @@ func (s *Server) streamResponseBody(stream *quic.Stream, id uint64, body io.Read
 }
 
 func (s *Server) handleWebSocket(stream *quic.Stream, reqTable *tunnel.HttpRequest) {
-	metrics.WSUpgrades.WithLabelValues(labelEgress, resultAttempt).Inc()
+	metrics.WSUpgrades.WithLabelValues(metrics.LabelEgress, metrics.ResultAttempt).Inc()
 
 	s.inflight.Add(1)
 	defer s.inflight.Add(-1)
@@ -637,7 +617,7 @@ func (s *Server) handleWebSocket(stream *quic.Stream, reqTable *tunnel.HttpReque
 	upstream, dialErr := s.dialOllamaWebSocket(reqTable)
 	if dialErr != nil {
 		s.writeError(stream, reqTable.Id(), dialErr.Error())
-		metrics.WSUpgrades.WithLabelValues(labelEgress, resultFail).Inc()
+		metrics.WSUpgrades.WithLabelValues(metrics.LabelEgress, metrics.ResultFail).Inc()
 
 		return
 	}
@@ -656,23 +636,33 @@ func (s *Server) handleWebSocket(stream *quic.Stream, reqTable *tunnel.HttpReque
 
 	writeErr := framing.WriteFrame(stream, okHdr)
 	if writeErr != nil {
-		metrics.WSUpgrades.WithLabelValues(labelEgress, resultFail).Inc()
+		metrics.WSUpgrades.WithLabelValues(metrics.LabelEgress, metrics.ResultFail).Inc()
 
 		return
 	}
 
-	metrics.WSUpgrades.WithLabelValues(labelEgress, resultOK).Inc()
+	metrics.WSUpgrades.WithLabelValues(metrics.LabelEgress, metrics.ResultOK).Inc()
 
-	errCh := make(chan error, wsPumpCount)
+	errCh := make(chan error, transport.WSPumpCount)
 
-	go pumpUpstreamToTunnel(reqTable.Id(), upstream, stream, errCh)
-	go pumpTunnelToUpstream(reqTable.Id(), stream, upstream, errCh)
+	// Both directions are owned here, exactly as in the ingress bridge: the first pump to finish tears the other down and
+	// both are joined before returning, so no pump writes into a connection that is already closed.
+	var pumps sync.WaitGroup
+	pumps.Go(func() { pumpUpstreamToTunnel(reqTable.Id(), upstream, stream, errCh) })
+	pumps.Go(func() { pumpTunnelToUpstream(reqTable.Id(), stream, upstream, errCh) })
 
-	<-errCh
+	<-errCh //nolint:errcheck // first pump to finish tears the other down; the error is the trigger, not an outcome
+
+	_ = upstream.Close()
+
+	stream.CancelRead(tunnelfb.ErrWSBridgeClosed)
+	stream.CancelWrite(tunnelfb.ErrWSBridgeClosed)
+
+	pumps.Wait()
 }
 
-// wsForwardableHeaders collects handshake-relevant client headers; matching
-// is case-insensitive (Go canonical vs wire spellings differ).
+// wsForwardableHeaders collects handshake-relevant client headers (matching is case-insensitive: wire spellings differ
+// from Go's canonical form).
 func wsForwardableHeaders(reqTable *tunnel.HttpRequest) http.Header {
 	const (
 		wsHeaderProtocol   = "Sec-WebSocket-Protocol"
@@ -705,6 +695,7 @@ func wsForwardableHeaders(reqTable *tunnel.HttpRequest) http.Header {
 	return hdr
 }
 
+// dialOllamaWebSocket upgrades to Ollama's WebSocket endpoint, forwarding only the handshake-relevant client headers.
 func (s *Server) dialOllamaWebSocket(reqTable *tunnel.HttpRequest) (*websocket.Conn, error) {
 	wsTarget := "ws" + strings.TrimPrefix(s.cfg.OllamaURL, "http") + string(reqTable.Path())
 
@@ -727,16 +718,17 @@ func (s *Server) dialOllamaWebSocket(reqTable *tunnel.HttpRequest) (*websocket.C
 	return upstream, nil
 }
 
+// pumpUpstreamToTunnel relays Ollama WebSocket frames into tunnel StreamChunks.
 func pumpUpstreamToTunnel(id uint64, upstream *websocket.Conn, stream *quic.Stream, errCh chan<- error) {
-	buf, _ := readBufPool.Get().(*[]byte)
-	defer readBufPool.Put(buf)
+	buf := transport.GetReadBuf()
+	defer transport.PutReadBuf(buf)
 
 	for {
 		n, readErr := upstream.Read(*buf)
 
 		if n > 0 {
-			chunk := tunnelfb.BuildStreamChunk(id, (*buf)[:n], false, chunkDirectionServerToClient,
-				tunnelfb.LoadInfo{Percent: 0, Inflight: 0, Queue: 0})
+			chunk := tunnelfb.BuildStreamChunk(id, (*buf)[:n], false, tunnelfb.DirectionServerToClient,
+				tunnelfb.ZeroLoadInfo())
 
 			writeErr := framing.WriteFrame(stream, chunk)
 			if writeErr != nil {
@@ -754,6 +746,7 @@ func pumpUpstreamToTunnel(id uint64, upstream *websocket.Conn, stream *quic.Stre
 	}
 }
 
+// pumpTunnelToUpstream relays tunnel StreamChunks into Ollama WebSocket frames.
 func pumpTunnelToUpstream(_ uint64, stream *quic.Stream, upstream *websocket.Conn, errCh chan<- error) {
 	for {
 		frame, err := framing.ReadFrame(stream)
@@ -765,18 +758,10 @@ func pumpTunnelToUpstream(_ uint64, stream *quic.Stream, upstream *websocket.Con
 
 		msg := tunnelfb.ParseMessage(frame)
 
-		if msg.PayloadType() != tunnel.PayloadStreamChunk {
+		chunk, ok := tunnelfb.StreamChunkPayloadOf(msg)
+		if !ok {
 			continue
 		}
-
-		chunk := new(tunnel.StreamChunk)
-		table := &flatbuffers.Table{}
-
-		if !msg.Payload(table) {
-			continue
-		}
-
-		chunk.Init(table.Bytes, table.Pos)
 
 		data := chunk.DataBytes()
 
@@ -804,12 +789,4 @@ func (s *Server) writeError(stream *quic.Stream, id uint64, msg string) {
 	if writeErr != nil {
 		slog.Warn("egress: write error frame", "id", id, "error", writeErr)
 	}
-}
-
-func statusLabel(code int) string {
-	if code >= 100 && code < 600 {
-		return http.StatusText(code)
-	}
-
-	return statusUnknownLabel
 }
