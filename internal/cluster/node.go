@@ -545,9 +545,14 @@ func (n *Node) applyRotatedID(newID string) {
 	n.gen.Add(1)
 }
 
+// osHostname is the production hostname source; tests substitute a fake.
+//
+//nolint:gochecknoglobals // injection seam for regression tests
+var osHostname = os.Hostname
+
 // loadHostname returns the machine hostname, or "unknown" when it cannot be read.
 func loadHostname() string {
-	hostname, err := os.Hostname()
+	hostname, err := osHostname()
 	if err != nil || hostname == "" {
 		return "unknown"
 	}

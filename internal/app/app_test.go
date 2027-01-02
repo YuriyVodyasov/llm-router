@@ -77,7 +77,7 @@ func TestRegisterShutdownStepsLegacy(t *testing.T) {
 		shutdownCloser: closer.New(),
 	}
 
-	a.registerShutdownSteps(context.Background())
+	require.NoError(t, a.registerShutdownSteps(context.Background()))
 
 	require.NoError(t, a.shutdownCloser.CloseALL(context.Background()))
 }
@@ -112,7 +112,8 @@ func TestRoleConfigsLegacy(t *testing.T) {
 				di:    newDIContainer(flags),
 			}
 
-			ingressCfg, egressCfg := a.roleConfigs(context.Background())
+			ingressCfg, egressCfg, err := a.roleConfigs(context.Background())
+			require.NoError(t, err)
 
 			if tt.noIngress {
 				require.Empty(t, ingressCfg.HTTPListen)

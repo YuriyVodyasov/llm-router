@@ -33,10 +33,23 @@ const (
 // syncConcurrentCap bounds parallel peer syncs within one tick.
 const syncConcurrentCap = 8
 
+// syncerIface is the slice of the state syncer the plane uses. *membership.Syncer
+// satisfies it; tests substitute a fake.
+type syncerIface interface {
+	SyncWith(ctx context.Context, peerAddr string) error
+}
+
+// defaultNewTicker is the production tick source: a real ticker.
+func defaultNewTicker(d time.Duration) (<-chan time.Time, func()) {
+	t := time.NewTicker(d)
+
+	return t.C, t.Stop
+}
+
 // planeConfig wires the control-plane loops to the shared runtime state.
 type planeConfig struct {
 	table         *membership.Table
-	syncer        *membership.Syncer
+	syncer        syncerIface
 	db            *store.Store
 	selfID        func() string
 	gen           func() uint64
@@ -76,6 +89,14 @@ type plane struct {
 	// mDNS/broadcast transports, tests substitute a stub.
 	launchDiscovery func(ctx context.Context)
 
+	// serveDiscovery is the transport behind discoveryLoop; tests substitute a
+	// fake so no mDNS/broadcast traffic happens in unit tests.
+	serveDiscovery func(ctx context.Context, cfg discovery.Config, handler func(discovery.Announcement))
+
+	// newTicker is the tick source for the loops; tests substitute a fake so
+	// ticks are driven deterministically instead of waiting on real cadence.
+	newTicker func(d time.Duration) (<-chan time.Time, func())
+
 	// kickSync wakes syncLoop for an immediate pass: a discovery announcement
 	// of a not-yet-synced peer triggers it so the peer becomes routable on
 	// first contact. Buffered size 1 — a burst of announcements collapses
@@ -95,6 +116,8 @@ func newPlane(cfg planeConfig) *plane {
 		discCancel:      nil,
 		stopped:         false,
 		launchDiscovery: nil,
+		serveDiscovery:  nil,
+		newTicker:       nil,
 		kickSync:        make(chan struct{}, 1),
 		models:          atomic.Value{},
 	}
@@ -102,6 +125,8 @@ func newPlane(cfg planeConfig) *plane {
 	// launchDiscovery must reference the constructed plane (its method value),
 	// so it is wired after the literal; tests replace it with a stub.
 	planeInstance.launchDiscovery = planeInstance.discoveryLoop
+	planeInstance.serveDiscovery = discovery.Serve
+	planeInstance.newTicker = defaultNewTicker
 
 	return planeInstance
 }
@@ -154,7 +179,7 @@ func (p *plane) restartDiscovery() {
 }
 
 func (p *plane) discoveryLoop(ctx context.Context) {
-	discovery.Serve(ctx, discovery.Config{
+	p.serveDiscovery(ctx, discovery.Config{
 		NodeID:        p.cfg.selfID(),
 		QUICPort:      p.cfg.quicPort,
 		Gen:           p.cfg.gen,
@@ -188,8 +213,8 @@ func (p *plane) modelsSnapshot() []tunnelfb.ModelEntry {
 // modelsLoop keeps the local registry fresh; a change bumps the generation so
 // peers pick the new list up through state sync.
 func (p *plane) modelsLoop(ctx context.Context) {
-	ticker := time.NewTicker(modelsInterval)
-	defer ticker.Stop()
+	ticks, stopTicks := p.newTicker(modelsInterval)
+	defer stopTicks()
 
 	p.refreshModels(ctx)
 
@@ -197,7 +222,7 @@ func (p *plane) modelsLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-ticks:
 			p.refreshModels(ctx)
 		}
 	}
@@ -230,8 +255,8 @@ func (p *plane) refreshModels(ctx context.Context) {
 // retried on the next tick. A discovery kick of an unsynced peer runs the same
 // pass immediately. Cached QUIC connections reuse the dialed peer across ticks.
 func (p *plane) syncLoop(ctx context.Context) {
-	ticker := time.NewTicker(syncInterval)
-	defer ticker.Stop()
+	ticks, stopTicks := p.newTicker(syncInterval)
+	defer stopTicks()
 
 	p.syncOnce(ctx)
 
@@ -239,7 +264,7 @@ func (p *plane) syncLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-ticks:
 			p.syncOnce(ctx)
 		case <-p.kickSync:
 			p.syncOnce(ctx)
@@ -313,8 +338,8 @@ func syncFailureReason(err error) string {
 }
 
 func (p *plane) snapshotLoop(ctx context.Context) {
-	ticker := time.NewTicker(snapshotInterval)
-	defer ticker.Stop()
+	ticks, stopTicks := p.newTicker(snapshotInterval)
+	defer stopTicks()
 
 	p.saveSnapshot(ctx)
 
@@ -322,7 +347,7 @@ func (p *plane) snapshotLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-ticks:
 			p.cfg.table.Prune(time.Now())
 			p.saveSnapshot(ctx)
 		}

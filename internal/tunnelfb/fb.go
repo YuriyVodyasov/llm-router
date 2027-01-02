@@ -475,7 +475,7 @@ func finishMessage(builder *flatbuffers.Builder, payloadType tunnel.Payload, pay
 	// FinishMessageBuffer stamps the "TUNL" file identifier (file_identifier
 	// in schema/tunnel.fbs) at the end of every frame. Readers use
 	// GetRootAsMessage, which ignores the magic, so old and new nodes parse
-	// each other (ADR-004).
+	// each other.
 	tunnel.FinishMessageBuffer(builder, msg)
 
 	// Copy before returning the builder to the pool: FinishedBytes() is a

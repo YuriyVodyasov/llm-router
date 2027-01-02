@@ -2,7 +2,7 @@
 // inbound Ollama-style requests into calls to an OpenAI-compatible upstream and
 // back out as Ollama NDJSON. It owns the provider config, the API-key secret
 // (always via env or *_FILE, never argv, never a log line) and the
-// ollama-name -> provider-model map. The egress role branches to it (ADR-003);
+// ollama-name -> provider-model map. The egress role branches to it;
 // routing itself is unchanged.
 package gateway
 

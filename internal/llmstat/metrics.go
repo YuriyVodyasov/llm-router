@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-// llama.cpp slot-counter metric names (the /metrics refinement of ADR-002).
+// llama.cpp slot-counter metric names.
 // These are the assumed surface of a llama.cpp-instrumented build; on a default
 // build neither is present, so ParseSlots reports ok=false — a missing reading,
 // not an error — and the caller keeps its last good snapshot.

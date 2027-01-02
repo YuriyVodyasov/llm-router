@@ -1,7 +1,7 @@
 // Package app is the composition root of the node: it wires flags, logging,
 // the cluster control plane, the transport roles and the ordered shutdown.
-// cmd/node/main.go is a thin shell around app.Run; the DI-3 target shape
-// (lazy diContainer, see ADR-001) lives in this package.
+// cmd/node/main.go is a thin shell around app.Run; the lazy diContainer lives
+// in this package.
 package app
 
 import (

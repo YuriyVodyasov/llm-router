@@ -1,6 +1,6 @@
 // Package llmstat reads the local node's llama-server slot state — the most
 // precise "a user is generating right now" signal the other occupied sources
-// lack (ADR-002). /proc is readable only on the node's own host. Backends
+// lack. /proc is readable only on the node's own host. Backends
 // mirror gpuinfo (build-tag split); Sample delegates to the runProbe seam.
 package llmstat
 

@@ -302,7 +302,7 @@ func TestParseNodeStateRejectsOtherPayloads(t *testing.T) {
 // Message frame is finished with the "TUNL" file identifier (file_identifier in
 // schema/tunnel.fbs) so a frame can be recognized as a tunnel Message. Readers
 // use GetRootAsMessage, which ignores the trailing magic, so an old node and a
-// new node parse each other (docs/architecture.md, ADR-004).
+// new node parse each other.
 func TestFramesCarryTunnelIdentifier(t *testing.T) {
 	require.Equal(t, "TUNL", tunnel.MessageIdentifier, "identifier must match the schema")
 

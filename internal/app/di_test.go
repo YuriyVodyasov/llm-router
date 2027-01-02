@@ -36,10 +36,20 @@ func testLegacyFlags() *nodeFlags {
 func TestLegacyModeSkipsUnusedDeps(t *testing.T) {
 	di := newDIContainer(testLegacyFlags())
 
-	require.Nil(t, di.cluster(context.Background()), "legacy mode must not build the cluster")
-	require.Nil(t, di.consoleStopper(context.Background()), "legacy mode must not build the console")
+	clusterNode, err := di.cluster(context.Background())
+	require.ErrorIs(t, err, errLegacyMode, "legacy mode must signal the absent cluster")
+	require.Nil(t, clusterNode, "legacy mode must not build the cluster")
+
+	consoleStopper, err := di.consoleStopper(context.Background())
+	require.ErrorIs(t, err, errLegacyMode, "legacy mode must signal the absent console")
+	require.Nil(t, consoleStopper, "legacy mode must not build the console")
+
 	require.Nil(t, di.metricsStopper(context.Background()), "empty -metrics must not start the metrics server")
-	require.Equal(t, gateway.Setup{}, di.gatewaySetup(), "disabled gateway must not build a handler")
+
+	setup, err := di.gatewaySetup()
+	require.NoError(t, err)
+	require.Equal(t, gateway.Setup{}, setup, "disabled gateway must not build a handler")
+
 	require.Nil(t, di.egressControl(nil), "legacy mode must not build an egress control adapter")
 }
 

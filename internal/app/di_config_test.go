@@ -68,7 +68,8 @@ func TestIngressConfigLegacy(t *testing.T) {
 
 	di := newDIContainer(testLegacyConfigFlags(t, certs))
 
-	cfg := di.ingressConfig(context.Background())
+	cfg, err := di.ingressConfig(context.Background())
+	require.NoError(t, err)
 
 	require.Equal(t, ":11434", cfg.HTTPListen)
 	require.Equal(t, "127.0.0.1:4433", cfg.EgressAddr)
@@ -95,7 +96,8 @@ func TestEgressConfigLegacy(t *testing.T) {
 
 	di := newDIContainer(testLegacyConfigFlags(t, certs))
 
-	cfg := di.egressConfig(context.Background())
+	cfg, err := di.egressConfig(context.Background())
+	require.NoError(t, err)
 
 	require.Equal(t, "0.0.0.0:4433", cfg.ListenAddr)
 	require.Equal(t, "http://127.0.0.1:11434", cfg.OllamaURL)
@@ -128,13 +130,16 @@ func TestGatewaySetupEnabled(t *testing.T) {
 	}
 	di := newDIContainer(flags)
 
-	setup := di.gatewaySetup()
+	setup, err := di.gatewaySetup()
+	require.NoError(t, err)
 
 	require.NotNil(t, setup.Handler)
 	require.Equal(t, []string{"gpt", "llama3.2:70b"}, setup.Models)
 
 	// Second call returns the cached setup, not a rebuild.
-	require.Same(t, setup.Handler, di.gatewaySetup().Handler, "the setup must be cached")
+	setup2, err := di.gatewaySetup()
+	require.NoError(t, err)
+	require.Same(t, setup.Handler, setup2.Handler, "the setup must be cached")
 }
 
 // TestPeerConns verifies the client mTLS load + cache wiring (OnDial/OnDrop
@@ -145,7 +150,8 @@ func TestPeerConns(t *testing.T) {
 
 	di := newDIContainer(testLegacyConfigFlags(t, certs))
 
-	cache := di.peerConns()
+	cache, err := di.peerConns()
+	require.NoError(t, err)
 
 	require.NotNil(t, cache)
 	require.NotNil(t, cache.OnDial, "the cache must observe dial attempts")
@@ -156,7 +162,9 @@ func TestPeerConns(t *testing.T) {
 	cache.OnDial(true)
 	cache.OnDrop()
 
-	require.Same(t, cache, di.peerConns(), "the cache must be reused")
+	cache2, err := di.peerConns()
+	require.NoError(t, err)
+	require.Same(t, cache, cache2, "the cache must be reused")
 }
 
 // TestMetricsStopperNonEmpty starts the metrics server on an ephemeral port

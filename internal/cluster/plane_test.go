@@ -26,8 +26,8 @@ import (
 
 // testPlane wires a control-plane instance over a table, an optional syncer
 // and store; loops and client mTLS are left out so the concern under test
-// stays isolated.
-func testPlane(table *membership.Table, syncer *membership.Syncer, st *store.Store) *plane {
+// stays isolated. The syncer is an interface so tests can substitute a fake.
+func testPlane(table *membership.Table, syncer syncerIface, st *store.Store) *plane {
 	return newPlane(planeConfig{
 		table:         table,
 		syncer:        syncer,

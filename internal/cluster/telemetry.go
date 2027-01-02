@@ -66,6 +66,10 @@ type telemetry struct {
 	// tunnel holds the attached egress role (LoadSource) whose live
 	// inflight/queue feed self-announcements.
 	tunnel atomic.Value // LoadSource
+
+	// newTicker is the tick source for the loop; tests substitute a fake so
+	// ticks are driven deterministically instead of waiting on real cadence.
+	newTicker func(d time.Duration) (<-chan time.Time, func())
 }
 
 func newTelemetry(detector *occupied.Detector, bump func(), gen func() uint64, ollamaURL string) *telemetry {
@@ -77,6 +81,7 @@ func newTelemetry(detector *occupied.Detector, bump func(), gen func() uint64, o
 		wg:        sync.WaitGroup{},
 		res:       atomic.Value{},
 		tunnel:    atomic.Value{},
+		newTicker: defaultNewTicker,
 	}
 }
 
@@ -98,8 +103,8 @@ func (t *telemetry) loop(ctx context.Context) {
 		llmstatSource{telemetry: t},
 	)
 
-	ticker := time.NewTicker(resourcesInterval)
-	defer ticker.Stop()
+	ticks, stopTicks := t.newTicker(resourcesInterval)
+	defer stopTicks()
 
 	t.sample()
 	t.observe(ctx, src, true) // warm-up CPU baseline
@@ -108,7 +113,7 @@ func (t *telemetry) loop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-ticks:
 			t.sample()
 			t.observe(ctx, src, false)
 		}

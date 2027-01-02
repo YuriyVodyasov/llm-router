@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"log"
 	"log/slog"
@@ -82,9 +83,21 @@ func (a *App) Run() int {
 
 	rootCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 
-	a.registerShutdownSteps(rootCtx)
+	err := a.registerShutdownSteps(rootCtx)
+	if err != nil {
+		slog.Error("node: startup", "error", err)
+		a.drainShutdown(rootCtx)
 
-	ingressCfg, egressCfg := a.roleConfigs(rootCtx)
+		return 1
+	}
+
+	ingressCfg, egressCfg, err := a.roleConfigs(rootCtx)
+	if err != nil {
+		slog.Error("node: startup", "error", err)
+		a.drainShutdown(rootCtx)
+
+		return 1
+	}
 
 	roleErrCh := make(chan error, roleCount)
 
@@ -99,7 +112,10 @@ func (a *App) Run() int {
 // registerShutdownSteps wires the ordered-shutdown closer: metrics, cluster
 // store/loops and console, in startup order (CloseALL reverses it). Transport
 // roles drain themselves off rootCtx and are awaited by shutdownOnSignal.
-func (a *App) registerShutdownSteps(rootCtx context.Context) {
+// A getter that fails is returned to the caller (Run), which drains what was
+// registered and exits — the getters never os.Exit, so a fatal error after the
+// cluster is running cannot skip CloseALL.
+func (a *App) registerShutdownSteps(rootCtx context.Context) error {
 	// Metrics is only started when -metrics is set; the stopper is nil otherwise.
 	metricsStopper := a.di.metricsStopper(rootCtx)
 	if metricsStopper != nil {
@@ -108,7 +124,11 @@ func (a *App) registerShutdownSteps(rootCtx context.Context) {
 
 	// The cluster control plane is only built in router mode; legacy mode
 	// never constructs it (and neither the console nor the loops exist).
-	clusterNode := a.di.cluster(rootCtx)
+	clusterNode, err := a.di.cluster(rootCtx)
+	if err != nil && !errors.Is(err, errLegacyMode) {
+		return err
+	}
+
 	if clusterNode != nil {
 		a.shutdownCloser.Register("cluster store", storeCloseTimeout, clusterNode.Stop)
 
@@ -125,28 +145,58 @@ func (a *App) registerShutdownSteps(rootCtx context.Context) {
 		clusterNode.ServeLoops(clusterCtx)
 	}
 
-	consoleStopper := a.di.consoleStopper(rootCtx)
+	consoleStopper, err := a.di.consoleStopper(rootCtx)
+	if err != nil && !errors.Is(err, errLegacyMode) {
+		return err
+	}
+
 	if consoleStopper != nil {
 		a.shutdownCloser.Register("console", consoleStopTimeout, consoleStopper)
+	}
+
+	return nil
+}
+
+// drainShutdown winds down everything registered so far on a fatal startup
+// error: metrics, cluster store/loops and console are closed in reverse order
+// with a bounded budget. It uses a fresh, canceled-proof context (the root
+// context is still live here), matching the shutdown path's pattern.
+func (a *App) drainShutdown(rootCtx context.Context) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(rootCtx), shutdownBudget)
+	defer cancel()
+
+	err := a.shutdownCloser.CloseALL(ctx)
+	if err != nil {
+		slog.Error("node: shutdown", "error", err)
 	}
 }
 
 // roleConfigs builds the configs of the enabled roles only: an unused role
 // never pulls its config (and the cluster/gateway behind it) into existence.
-func (a *App) roleConfigs(rootCtx context.Context) (ingress.Config, egress.Config) {
+func (a *App) roleConfigs(rootCtx context.Context) (ingress.Config, egress.Config, error) {
 	var ingressCfg ingress.Config
 
 	var egressCfg egress.Config
 
 	if !*a.flags.noIngress {
-		ingressCfg = a.di.ingressConfig(rootCtx)
+		cfg, err := a.di.ingressConfig(rootCtx)
+		if err != nil {
+			return ingress.Config{}, egress.Config{}, err
+		}
+
+		ingressCfg = cfg
 	}
 
 	if !*a.flags.noEgress {
-		egressCfg = a.di.egressConfig(rootCtx)
+		cfg, err := a.di.egressConfig(rootCtx)
+		if err != nil {
+			return ingress.Config{}, egress.Config{}, err
+		}
+
+		egressCfg = cfg
 	}
 
-	return ingressCfg, egressCfg
+	return ingressCfg, egressCfg, nil
 }
 
 // startRoles launches the enabled transport roles; each reports its exit on

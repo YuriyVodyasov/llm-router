@@ -17,7 +17,7 @@ const (
 	// maxClockSkew bounds how far ahead of the wall clock a settings stamp may
 	// push this node's write clock: a peer whose clock runs wild must not drag
 	// our clock — and therefore every future write of ours — into the far future;
-	// beyond this window the observed stamp only wins its own key (ADR-005).
+	// beyond this window the observed stamp only wins its own key.
 	maxClockSkew = 5 * time.Minute
 )
 
