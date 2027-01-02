@@ -8,6 +8,8 @@ BINARY_NVML := bin/node-nvml
 MODULE      := github.com/YuriyVodyasov/llm-router
 PKG_VERSION := $(MODULE)/pkg/version
 
+COVERAGE_MIN ?= 75
+
 VERSION ?= $(shell git describe --tags --always --dirty= 2>/dev/null)
 COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null)
 DATE    ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -22,7 +24,7 @@ LDFLAGS := -s -w \
  	build-linux-amd64 build-linux-arm64 build-darwin-amd64 build-darwin-arm64 \
  	build-windows-amd64 build-windows-arm64 \
  	licenses licenses-check licenses-verify \
- 	test vet fmt fmt-verify lint lint-nvml lint-vet tidy check run run-ingress run-egress \
+ 	test coverage vet fmt fmt-verify lint lint-nvml lint-vet tidy check run run-ingress run-egress \
  package-linux dist-darwin dist-windows dist clean
 
 help: ## Show this help
@@ -122,6 +124,17 @@ dist: ## Build the full release set into dist/ (deb + darwin/windows zips)
 test: ## Run all tests
 	go test ./...
 
+# coverage runs the suite with a coverage gate: it fails when the aggregate
+# statement coverage drops below $(COVERAGE_MIN)%. Override per-invocation, e.g.
+# `make coverage COVERAGE_MIN=60`.
+# The gate excludes generated code, examples, tool mains and the thin cmd/node
+# composition root — they carry no testable logic (see AGENTS.md).
+coverage: ## Run tests with a coverage gate (COVERAGE_MIN=75 by default)
+	go test ./... -covermode=atomic -coverprofile=coverage.out -count=1
+	@grep -v -E '^github\.com/YuriyVodyasov/llm-router/(internal/gen/tunnel|pkg/closer/examples|tools/noconcat/cmd/noconcat|cmd/node)/' coverage.out > coverage.filtered.out
+	@go tool cover -func=coverage.filtered.out | awk -v min=$(COVERAGE_MIN) '/^total:/ { nf = split($$0, a, "\t"); p = a[nf]; sub(/%/,"",p); printf "coverage: %s%% (min %d%%)\n", p, min; exit ((p + 0) >= min ? 0 : 1) }'
+	@rm -f coverage.filtered.out
+
 vet: ## go vet ./...
 	go vet ./...
 
@@ -151,7 +164,7 @@ licenses-verify: ## Fail if THIRD_PARTY_LICENSES is stale (part of check)
 licenses-check: ## Compliance gate: classify every dependency license via go-licenses
 	go-licenses check --ignore modernc.org/mathutil ./...
 
-check: fmt-verify vet test lint lint-vet licenses-check licenses-verify ## Full quality gate (the mandatory loop from AGENTS.md)
+check: fmt-verify vet test coverage lint lint-vet licenses-check licenses-verify ## Full quality gate (the mandatory loop from AGENTS.md)
 
 run: build ## Run both roles locally (:11434 must be free); ARGS="--flag" to pass flags
 	./$(BINARY) $(ARGS)

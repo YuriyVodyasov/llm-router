@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
+	_ "github.com/quic-go/quic-go/qlog" // registers the quic-16 event schema via init
 	"github.com/quic-go/quic-go/qlogwriter"
 )
 
@@ -57,10 +58,11 @@ func QuicConfig(enableQlog, allow0RTT bool) *quic.Config {
 	}
 
 	if enableQlog {
-		// quic-go v0.62 dropped the logging.ConnectionTracer API; the Tracer
-		// callback now returns a qlogwriter.Trace. NewConnectionFileSeq writes
-		// the JSON-SEQ qlog format (the FileSeq goroutine flushes and closes
-		// the file when the last producer closes).
+		// quic-go dropped the logging.ConnectionTracer API; the Tracer callback
+		// now returns a qlogwriter.Trace. NewConnectionFileSeq writes the
+		// JSON-SEQ qlog format (the FileSeq goroutine flushes and closes the
+		// file when the last producer closes). The event schema is registered
+		// by the qlog package's init, not passed at construction time.
 		cfg.Tracer = func(
 			_ context.Context, isClient bool, connID quic.ConnectionID,
 		) qlogwriter.Trace {

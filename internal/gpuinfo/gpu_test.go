@@ -40,3 +40,11 @@ func TestSummarizeTieKeepsFirstDevice(t *testing.T) {
 
 	assert.Equal(t, "first", Summarize(devices).Name)
 }
+
+func TestClampUint8CapsAtMaxPercent(t *testing.T) {
+	assert.Equal(t, uint8(0), clampUint8(0))
+	assert.Equal(t, uint8(37), clampUint8(37))
+	assert.Equal(t, uint8(100), clampUint8(100))
+	assert.Equal(t, uint8(100), clampUint8(150), "readings above 100 are capped")
+	assert.Equal(t, uint8(100), clampUint8(1<<20), "huge readings are capped")
+}
